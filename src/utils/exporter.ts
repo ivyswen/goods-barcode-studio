@@ -53,10 +53,16 @@ export interface BatchExportOptions {
   onProgress?: (current: number, total: number, message: string) => void;
 }
 
-export interface BatchBuildResult {
-  files: ExportFileResult[];
+export interface BatchStreamResult {
   manifestEntries: ManifestEntry[];
   renamedCount: number;
+  totalFilesWritten: number;
+}
+
+export interface BatchFolderOps {
+  baseDir: string;
+  ensureDir: (dirPath: string) => Promise<void>;
+  writeFile: (filePath: string, bytes: Uint8Array) => Promise<void>;
 }
 
 const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
@@ -361,42 +367,65 @@ export function generateJsonManifest(entries: ManifestEntry[]): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(data, null, 2));
 }
 
+export interface BatchBuildResult {
+  files: ExportFileResult[];
+  manifestEntries: ManifestEntry[];
+  renamedCount: number;
+}
+
+type BatchFileVisitor = (file: {
+  fileName: string;
+  folder?: string;
+  bytes: Uint8Array;
+  mimeType: string;
+  writtenIndex: number;
+  totalFilesExpected: number;
+}) => Promise<void>;
+
 /**
- * 批量编排转换导出文件与清单（含重名防覆盖与分批让出主线程）
+ * 统一批量导出流水线（逐条转换、防重名、主线程让出与清单生成）
  */
-export async function buildBatchExportFiles(
+async function runBatchExportPipeline(
   items: BarcodeExportItem[],
-  options: BatchExportOptions
-): Promise<BatchBuildResult> {
+  options: BatchExportOptions,
+  onFile: BatchFileVisitor
+): Promise<BatchStreamResult> {
   const isBoth = options.format === "both";
   const formatsToExport: SingleExportFormat[] = isBoth ? ["svg", "png"] : [options.format as SingleExportFormat];
   const extensions = formatsToExport.map((fmt) => (fmt === "jpeg" ? "jpg" : fmt));
   const folders = isBoth ? ["svg", "png"] : [undefined];
 
+  const totalFilesExpected =
+    items.length * formatsToExport.length + (options.includeCsv ? 1 : 0) + (options.includeJson ? 1 : 0);
+
   const usedKeys = new Set<string>();
-  const files: ExportFileResult[] = [];
   const manifestEntries: ManifestEntry[] = [];
   let renamedCount = 0;
+  let writtenFiles = 0;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    options.onProgress?.(i + 1, items.length, `正在处理 (${i + 1}/${items.length})：${item.name}...`);
-
     const desiredBody = formatFileNameBody(item, i, options.namingPattern);
     const { baseName, renamed } = resolveUniqueBaseName(desiredBody, extensions, usedKeys, folders);
     if (renamed) renamedCount += 1;
 
     for (let fIdx = 0; fIdx < formatsToExport.length; fIdx++) {
       const fmt = formatsToExport[fIdx];
-      const converted = await convertBarcode(item, fmt, options.scale, options.backgroundColor);
+      const bg = item.backgroundColor ?? options.backgroundColor;
+      const converted = await convertBarcode(item, fmt, options.scale, bg);
       const fileName = `${baseName}.${converted.extension}`;
       const folder = folders[fIdx];
 
-      files.push({
+      writtenFiles += 1;
+      options.onProgress?.(writtenFiles, totalFilesExpected, `正在处理 (${writtenFiles}/${totalFilesExpected})：${fileName}...`);
+
+      await onFile({
         fileName,
         folder,
         bytes: converted.bytes,
         mimeType: converted.mimeType,
+        writtenIndex: writtenFiles,
+        totalFilesExpected,
       });
 
       if (fIdx === 0) {
@@ -416,26 +445,119 @@ export async function buildBatchExportFiles(
   }
 
   if (options.includeCsv) {
-    options.onProgress?.(items.length, items.length, "正在生成 Excel 清单文件 (CSV)...");
+    writtenFiles += 1;
+    options.onProgress?.(writtenFiles, totalFilesExpected, "正在生成 Excel 清单文件 (CSV)...");
     const csvBytes = generateCsvManifest(manifestEntries);
-    files.push({
+    await onFile({
       fileName: CSV_MANIFEST_FILENAME,
       bytes: csvBytes,
       mimeType: "text/csv",
+      writtenIndex: writtenFiles,
+      totalFilesExpected,
     });
   }
 
   if (options.includeJson) {
-    options.onProgress?.(items.length, items.length, "正在生成 JSON 数据文件...");
+    writtenFiles += 1;
+    options.onProgress?.(writtenFiles, totalFilesExpected, "正在生成 JSON 数据文件...");
     const jsonBytes = generateJsonManifest(manifestEntries);
-    files.push({
+    await onFile({
       fileName: JSON_MANIFEST_FILENAME,
       bytes: jsonBytes,
       mimeType: "application/json",
+      writtenIndex: writtenFiles,
+      totalFilesExpected,
     });
   }
 
-  return { files, manifestEntries, renamedCount };
+  return { manifestEntries, renamedCount, totalFilesWritten: writtenFiles };
+}
+
+/**
+ * 批量编排转换导出文件与清单（内存收集版，供轻量场景或测试复用）
+ */
+export async function buildBatchExportFiles(
+  items: BarcodeExportItem[],
+  options: BatchExportOptions
+): Promise<BatchBuildResult> {
+  const files: ExportFileResult[] = [];
+  const summary = await runBatchExportPipeline(items, options, async (file) => {
+    files.push({
+      fileName: file.fileName,
+      folder: file.folder,
+      bytes: file.bytes,
+      mimeType: file.mimeType,
+    });
+  });
+
+  return {
+    files,
+    manifestEntries: summary.manifestEntries,
+    renamedCount: summary.renamedCount,
+  };
+}
+
+/**
+ * 流式逐条转换并直接写入本地目标文件夹（单套编排，含失败位置精确定位）
+ */
+export async function exportBatchToFolder(
+  items: BarcodeExportItem[],
+  options: BatchExportOptions,
+  folderOps: BatchFolderOps
+): Promise<BatchStreamResult> {
+  const cleanDir = folderOps.baseDir.replace(/[\\/]+$/, "");
+  const createdSubDirs = new Set<string>();
+
+  return runBatchExportPipeline(items, options, async (file) => {
+    const targetPath = file.folder ? `${cleanDir}/${file.folder}/${file.fileName}` : `${cleanDir}/${file.fileName}`;
+    try {
+      if (file.folder) {
+        const subDirPath = `${cleanDir}/${file.folder}`;
+        if (!createdSubDirs.has(subDirPath)) {
+          await folderOps.ensureDir(subDirPath);
+          createdSubDirs.add(subDirPath);
+        }
+      }
+      await folderOps.writeFile(targetPath, file.bytes);
+    } catch (writeErr) {
+      const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
+      throw new Error(
+        `已在第 ${file.writtenIndex}/${file.totalFilesExpected} 个文件（${file.fileName}）处写入中断（前 ${file.writtenIndex - 1} 个文件已写入目标目录）：${detail}`
+      );
+    }
+  });
+}
+
+/**
+ * 流式逐条转换并直接喂入 ZIP 归档，避免全量中间数组内存驻留
+ */
+export async function buildBatchZipBytes(
+  items: BarcodeExportItem[],
+  options: BatchExportOptions & { onZipProgress?: (percent: number, message: string) => void }
+): Promise<{ zipBytes: Uint8Array; manifestEntries: ManifestEntry[]; renamedCount: number }> {
+  const { default: JSZip } = await import("jszip");
+  const archive = new JSZip();
+
+  const summary = await runBatchExportPipeline(items, options, async (file) => {
+    if (file.folder) {
+      archive.folder(file.folder)?.file(file.fileName, file.bytes);
+    } else {
+      archive.file(file.fileName, file.bytes);
+    }
+  });
+
+  const zipBytes = await archive.generateAsync(
+    { type: "uint8array", compression: "DEFLATE", compressionOptions: { level: 6 } },
+    (meta) => {
+      options.onZipProgress?.(meta.percent, `正在压缩打包 (${meta.percent.toFixed(0)}%)...`);
+    }
+  );
+
+  return {
+    zipBytes,
+    manifestEntries: summary.manifestEntries,
+    renamedCount: summary.renamedCount,
+  };
 }
 
 /**

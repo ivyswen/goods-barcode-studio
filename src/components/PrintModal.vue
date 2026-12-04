@@ -200,8 +200,9 @@ interface RenderedLabelSvg {
   barWidthPx: number;
 }
 
-const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => {
+const renderedSvgResult = computed<{ map: Map<string, RenderedLabelSvg>; failedNames: string[] }>(() => {
   const map = new Map<string, RenderedLabelSvg>();
+  const failedNames: string[] = [];
   for (const entry of itemEntries.value) {
     const item = entry.item;
     if (map.has(item.id)) continue;
@@ -227,6 +228,7 @@ const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => {
         barWidthPx: barWidth,
       });
     } catch {
+      failedNames.push(item.name);
       map.set(item.id, {
         svg: item.svg,
         svgWidthPx: item.svgWidthPx ?? 240,
@@ -235,8 +237,11 @@ const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => {
       });
     }
   }
-  return map;
+  return { map, failedNames };
 });
+
+const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => renderedSvgResult.value.map);
+const rerenderFailedNames = computed<string[]>(() => renderedSvgResult.value.failedNames);
 
 function getLabelSvg(item: BarcodeExportItem): string {
   return renderedSvgMap.value.get(item.id)?.svg ?? item.svg;
@@ -339,22 +344,39 @@ onBeforeUnmount(() => {
 });
 
 const canExecutePrint = computed<boolean>(() => {
+  if (!props.isOpen) return false;
   if (totalLabelsCount.value === 0 || !layoutValidation.value.valid || isOverPrintLimit.value) return false;
   if (criticalScannabilityIssues.value.length > 0 && !confirmCriticalScannability.value) return false;
   return true;
 });
 
+function syncDynamicPrintStyle(): void {
+  if (!canExecutePrint.value) {
+    removeDynamicPrintStyle();
+    return;
+  }
+  let styleEl = document.getElementById(PRINT_STYLE_ID) as HTMLStyleElement | null;
+  if (!styleEl) {
+    styleEl = document.createElement("style");
+    styleEl.id = PRINT_STYLE_ID;
+    document.head.appendChild(styleEl);
+  }
+  styleEl.textContent = generatePrintStyle(config);
+}
+
+watch(
+  [() => props.isOpen, canExecutePrint, config],
+  () => {
+    syncDynamicPrintStyle();
+  },
+  { deep: true, immediate: true }
+);
+
 async function handlePrint(): Promise<void> {
   if (!canExecutePrint.value) return;
 
-  removeDynamicPrintStyle();
-
-  const styleEl = document.createElement("style");
-  styleEl.id = PRINT_STYLE_ID;
-  styleEl.textContent = generatePrintStyle(config);
-  document.head.appendChild(styleEl);
-
-  window.addEventListener("afterprint", removeDynamicPrintStyle, { once: true });
+  syncDynamicPrintStyle();
+  window.addEventListener("afterprint", syncDynamicPrintStyle, { once: true });
 
   await nextTick();
   window.print();
@@ -553,6 +575,13 @@ async function handlePrint(): Promise<void> {
             </ul>
           </div>
 
+          <div v-if="rerenderFailedNames.length" class="print-alert print-alert-warn">
+            <strong>部分条码动态重渲染失败</strong>
+            <p>
+              以下条码已回退至初始生成快照，“人工可读数字条码”开关可能未对其生效：{{ rerenderFailedNames.slice(0, 3).join("、") }}{{ rerenderFailedNames.length > 3 ? ` 等 ${rerenderFailedNames.length} 项` : "" }}。
+            </p>
+          </div>
+
           <div v-if="isOverPrintLimit" class="print-alert print-alert-error">
             <strong>超出单次打印上限</strong>
             <p>当前总标签数为 {{ totalLabelsCount }} 张，超过单次 {{ MAX_PRINT_LABELS }} 张保护上限。请减少份数或分批打印，以防 WebView 内存卡顿。</p>
@@ -568,7 +597,7 @@ async function handlePrint(): Promise<void> {
               </label>
               <label class="compact-switch">
                 <input type="checkbox" v-model="config.showCodeText" />
-                <span>人工可读数字条码</span>
+                <span>人工可读数字条码 <small style="color: #6b7280;">(仅影响打印)</small></span>
               </label>
               <label class="compact-switch">
                 <input type="checkbox" v-model="config.showPrice" />
@@ -795,9 +824,9 @@ async function handlePrint(): Promise<void> {
     </div>
   </div>
 
-  <!-- 通过 Teleport 挂载到 body，避免处于 @media print 隐藏的 overlay 内部导致打印空白 -->
+  <!-- 通过 Teleport 挂载到 body，避免处于 @media print 隐藏的 overlay 内部导致打印空白；仅在通过全部门禁后挂载以防 Ctrl+P 绕过 -->
   <Teleport to="body">
-    <div v-if="isOpen && layoutValidation.valid && !isOverPrintLimit" id="print-portal" class="print-portal-dom">
+    <div v-if="canExecutePrint" id="print-portal" class="print-portal-dom">
       <div
         v-for="(page, pIdx) in pages"
         :key="pIdx"

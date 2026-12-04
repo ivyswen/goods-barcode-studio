@@ -33,20 +33,15 @@ import {
   parseAndValidateBackup,
 } from "./utils/backup";
 import {
-  CSV_MANIFEST_FILENAME,
-  JSON_MANIFEST_FILENAME,
   type ExportFormat,
   type SingleExportFormat,
   type ImageScale,
   type NamingPattern,
   type ExportTarget,
-  type ManifestEntry,
   formatFileNameBody,
-  resolveUniqueBaseName,
   convertBarcode,
-  buildBatchExportFiles,
-  generateCsvManifest,
-  generateJsonManifest,
+  exportBatchToFolder,
+  buildBatchZipBytes,
   triggerBrowserDownload,
   copyImageToClipboard,
   copyTextToClipboard,
@@ -123,7 +118,8 @@ const isCheckingUpdate = ref<boolean>(false);
 const updateCheckError = ref<string>("");
 const availableUpdateResult = shallowRef<UpdateCheckResult | null>(null);
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-let updateCheckSeq = 0;
+let manualCheckSeq = 0;
+let silentCheckSeq = 0;
 
 // 导出进度状态
 const isExporting = ref<boolean>(false);
@@ -238,10 +234,11 @@ onBeforeUnmount(() => {
 });
 
 async function runSilentUpdateCheck(): Promise<void> {
-  const seq = ++updateCheckSeq;
+  if (isCheckingUpdate.value || manualCheckSeq > 0) return;
+  const seq = ++silentCheckSeq;
   try {
     const res = await checkForAppUpdate(false);
-    if (seq === updateCheckSeq && res.status === "available") {
+    if (seq === silentCheckSeq && manualCheckSeq === 0 && !isCheckingUpdate.value && res.status === "available") {
       availableUpdateResult.value = res;
     }
   } catch {
@@ -256,20 +253,24 @@ async function openUpdateModalAndCheck(): Promise<void> {
 }
 
 async function triggerManualUpdateCheck(): Promise<void> {
-  const seq = ++updateCheckSeq;
+  if (startupUpdateTimer) {
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
+  const seq = ++manualCheckSeq;
   isCheckingUpdate.value = true;
   updateCheckError.value = "";
   try {
     const res = await checkForAppUpdate(true);
-    if (seq === updateCheckSeq) {
+    if (seq === manualCheckSeq) {
       availableUpdateResult.value = res;
     }
   } catch (err) {
-    if (seq === updateCheckSeq) {
+    if (seq === manualCheckSeq) {
       updateCheckError.value = err instanceof Error ? err.message : "连接 GitHub 检查更新失败。";
     }
   } finally {
-    if (seq === updateCheckSeq) {
+    if (seq === manualCheckSeq) {
       isCheckingUpdate.value = false;
     }
   }
@@ -397,7 +398,7 @@ function handleImportConfigFile(event: Event): void {
 
 // 计算属性
 const activeItem = computed<BarcodeItem | null>(
-  () => items.value.find((item) => item.id === activeId.value) ?? items.value[0] ?? null
+  () => (activeId.value ? items.value.find((item) => item.id === activeId.value) ?? null : null)
 );
 const currentFormatNote = computed<string>(
   () => formatOptions.find((item) => item.value === selectedFormat.value)?.note ?? ""
@@ -653,6 +654,12 @@ async function generateBatch(): Promise<void> {
   await executeBatchGeneration(parsed.rows, parsed.extraColumnLines);
 }
 
+function cancelTwelveDigitPrompt(): void {
+  if (!pendingTwelveDigitPrompt.value) return;
+  pendingTwelveDigitPrompt.value = null;
+  setStatus("已取消本次 12 位条码识别，输入内容已保留。", "neutral");
+}
+
 async function resolveTwelveDigitPrompt(choice: "UPC" | "EAN13" | "SMART"): Promise<void> {
   const prompt = pendingTwelveDigitPrompt.value;
   pendingTwelveDigitPrompt.value = null;
@@ -820,6 +827,15 @@ async function executeBatchExport(): Promise<void> {
   exportProgress.message = "正在准备导出目标...";
 
   try {
+    const sharedExportOpts = {
+      format: exportConfig.format,
+      scale: exportConfig.scale,
+      namingPattern: exportConfig.namingPattern,
+      includeCsv: exportConfig.includeCsv,
+      includeJson: exportConfig.includeJson,
+      backgroundColor: backgroundColor.value,
+    };
+
     if (exportConfig.target === "folder" && IS_TAURI) {
       exportProgress.message = "正在选择目标保存文件夹...";
       const selectedDir = await open({
@@ -832,105 +848,30 @@ async function executeBatchExport(): Promise<void> {
         return;
       }
 
-      const cleanDir = selectedDir.replace(/[\\/]+$/, "");
-      const isBoth = exportConfig.format === "both";
-      const formatsToExport: SingleExportFormat[] = isBoth
-        ? ["svg", "png"]
-        : [exportConfig.format as SingleExportFormat];
-      const extensions = formatsToExport.map((fmt) => (fmt === "jpeg" ? "jpg" : fmt));
-      const folders = isBoth ? ["svg", "png"] : [undefined];
-      const usedKeys = new Set<string>();
-      const manifestEntries: ManifestEntry[] = [];
-      const createdSubDirs = new Set<string>();
-      let renamedCount = 0;
-
-      const totalFilesExpected =
-        targetList.length * formatsToExport.length +
-        (exportConfig.includeCsv ? 1 : 0) +
-        (exportConfig.includeJson ? 1 : 0);
-      let writtenFiles = 0;
-
-      for (let i = 0; i < targetList.length; i++) {
-        const item = targetList[i];
-        const desiredBody = formatFileNameBody(item, i, exportConfig.namingPattern);
-        const { baseName, renamed } = resolveUniqueBaseName(desiredBody, extensions, usedKeys, folders);
-        if (renamed) renamedCount += 1;
-
-        for (let fIdx = 0; fIdx < formatsToExport.length; fIdx++) {
-          const fmt = formatsToExport[fIdx];
-          const converted = await convertBarcode(item, fmt, exportConfig.scale, backgroundColor.value);
-          const fileName = `${baseName}.${converted.extension}`;
-          const folder = folders[fIdx];
-
-          exportProgress.current = i + 1;
-          exportProgress.percent = Math.round(((writtenFiles + 1) / Math.max(1, totalFilesExpected)) * 100);
-          exportProgress.message = `正在转换并写入 (${writtenFiles + 1}/${totalFilesExpected})：${fileName}...`;
-
-          try {
-            if (folder) {
-              const subDirPath = `${cleanDir}/${folder}`;
-              if (!createdSubDirs.has(subDirPath)) {
-                await mkdir(subDirPath, { recursive: true });
-                createdSubDirs.add(subDirPath);
-              }
-              await writeFile(`${subDirPath}/${fileName}`, converted.bytes);
-            } else {
-              await writeFile(`${cleanDir}/${fileName}`, converted.bytes);
-            }
-          } catch (writeErr) {
-            const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
-            throw new Error(
-              `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${fileName}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
-            );
-          }
-
-          writtenFiles += 1;
-          if (fIdx === 0) {
-            manifestEntries.push({
-              index: i + 1,
-              name: item.name,
-              value: item.value,
-              format: item.format,
-              fileName: isBoth ? `svg/${fileName}` : fileName,
-            });
-          }
+      const summary = await exportBatchToFolder(
+        targetList,
+        {
+          ...sharedExportOpts,
+          onProgress: (current, total, message) => {
+            exportProgress.current = current;
+            exportProgress.total = total;
+            exportProgress.percent = Math.round((current / Math.max(1, total)) * 100);
+            exportProgress.message = message;
+          },
+        },
+        {
+          baseDir: selectedDir,
+          ensureDir: async (dirPath: string) => {
+            await mkdir(dirPath, { recursive: true });
+          },
+          writeFile: async (filePath: string, bytes: Uint8Array) => {
+            await writeFile(filePath, bytes);
+          },
         }
-
-        if (i > 0 && i % 15 === 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        }
-      }
-
-      if (exportConfig.includeCsv) {
-        exportProgress.message = `正在写入清单 (${writtenFiles + 1}/${totalFilesExpected})：${CSV_MANIFEST_FILENAME}...`;
-        exportProgress.percent = Math.round(((writtenFiles + 1) / Math.max(1, totalFilesExpected)) * 100);
-        try {
-          await writeFile(`${cleanDir}/${CSV_MANIFEST_FILENAME}`, generateCsvManifest(manifestEntries));
-          writtenFiles += 1;
-        } catch (writeErr) {
-          const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
-          throw new Error(
-            `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${CSV_MANIFEST_FILENAME}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
-          );
-        }
-      }
-
-      if (exportConfig.includeJson) {
-        exportProgress.message = `正在写入清单 (${writtenFiles + 1}/${totalFilesExpected})：${JSON_MANIFEST_FILENAME}...`;
-        exportProgress.percent = 100;
-        try {
-          await writeFile(`${cleanDir}/${JSON_MANIFEST_FILENAME}`, generateJsonManifest(manifestEntries));
-          writtenFiles += 1;
-        } catch (writeErr) {
-          const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
-          throw new Error(
-            `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${JSON_MANIFEST_FILENAME}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
-          );
-        }
-      }
+      );
 
       const renameNote =
-        renamedCount > 0 ? `（${renamedCount} 个重名项已自动添加序号防覆盖）` : "";
+        summary.renamedCount > 0 ? `（${summary.renamedCount} 个重名项已自动添加序号防覆盖）` : "";
       setStatus(`批量导出成功！已将 ${targetList.length} 个条码保存至文件夹：${selectedDir}${renameNote}`, "success");
     } else {
       const zipFileName = `商品条码_${exportConfig.format.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.zip`;
@@ -946,17 +887,16 @@ async function executeBatchExport(): Promise<void> {
         }
       }
 
-      const built = await buildBatchExportFiles(targetList, {
-        format: exportConfig.format,
-        scale: exportConfig.scale,
-        namingPattern: exportConfig.namingPattern,
-        includeCsv: exportConfig.includeCsv,
-        includeJson: exportConfig.includeJson,
-        backgroundColor: backgroundColor.value,
+      const built = await buildBatchZipBytes(targetList, {
+        ...sharedExportOpts,
         onProgress: (current, total, message) => {
           exportProgress.current = current;
           exportProgress.total = total;
           exportProgress.percent = Math.round((current / Math.max(1, total)) * 85);
+          exportProgress.message = message;
+        },
+        onZipProgress: (percent, message) => {
+          exportProgress.percent = 85 + Math.round(percent * 0.15);
           exportProgress.message = message;
         },
       });
@@ -964,31 +904,11 @@ async function executeBatchExport(): Promise<void> {
       const renameNote =
         built.renamedCount > 0 ? `（${built.renamedCount} 个重名项已自动添加序号防覆盖）` : "";
 
-      exportProgress.message = "正在打包生成 ZIP 压缩文件...";
-      const { default: JSZip } = await import("jszip");
-      const archive = new JSZip();
-
-      built.files.forEach((file) => {
-        if (file.folder) {
-          archive.folder(file.folder)?.file(file.fileName, file.bytes);
-        } else {
-          archive.file(file.fileName, file.bytes);
-        }
-      });
-
-      const zipBytes = await archive.generateAsync(
-        { type: "uint8array", compression: "DEFLATE", compressionOptions: { level: 6 } },
-        (meta) => {
-          exportProgress.percent = 85 + Math.round(meta.percent * 0.15);
-          exportProgress.message = `正在压缩打包 (${meta.percent.toFixed(0)}%)...`;
-        }
-      );
-
       if (IS_TAURI && savePath) {
-        await writeFile(savePath, zipBytes);
+        await writeFile(savePath, built.zipBytes);
         setStatus(`已成功导出 ${targetList.length} 个条形码的 ZIP 压缩包！${renameNote}`, "success");
       } else {
-        triggerBrowserDownload(new Blob([zipBytes], { type: "application/zip" }), zipFileName);
+        triggerBrowserDownload(new Blob([built.zipBytes], { type: "application/zip" }), zipFileName);
         setStatus(`已下载 ${targetList.length} 个条形码的 ZIP 压缩包！${renameNote}`, "success");
       }
     }
@@ -1238,7 +1158,7 @@ async function executeBatchExport(): Promise<void> {
           </div>
         </div>
         <p>
-          每行一条记录，可使用 <strong>商品名称,条码</strong>、制表符或分号分隔（品名含逗号可用双引号包裹）；首条非空行可包含“商品名称,条码”表头。
+          每行一条记录，可使用 <strong>商品名称,条码</strong>、制表符或分号分隔（品名含逗号可用双引号包裹，支持 <code>#</code> 注释行）；首条有效行可包含“商品名称,条码”表头。
         </p>
         <div class="batch-tips">
           <span>最多 500 条</span>
@@ -1361,14 +1281,14 @@ async function executeBatchExport(): Promise<void> {
     </footer>
 
     <!-- 12位数字智能识别消歧弹窗 -->
-    <div v-if="pendingTwelveDigitPrompt" class="modal-overlay" @click.self="pendingTwelveDigitPrompt = null">
+    <div v-if="pendingTwelveDigitPrompt" class="modal-overlay" @click.self="cancelTwelveDigitPrompt">
       <div class="modal-card disambiguate-modal-card">
         <div class="modal-header">
           <div>
             <p class="eyebrow">12-DIGIT FORMAT DISAMBIGUATION</p>
             <h3>确认 12 位数字条码制式</h3>
           </div>
-          <button class="modal-close" @click="pendingTwelveDigitPrompt = null">×</button>
+          <button class="modal-close" @click="cancelTwelveDigitPrompt">×</button>
         </div>
         <div class="modal-body">
           <p class="disambiguate-desc">
@@ -1391,8 +1311,9 @@ async function executeBatchExport(): Promise<void> {
               class="disambiguate-choice"
               @click="resolveTwelveDigitPrompt('SMART')"
             >
-              <strong>智能分流（推荐 · 按末位校验自动区分）</strong>
-              <span>校验符合 UPC-A 的 {{ pendingTwelveDigitPrompt.upcValidCount }} 条保持 12 位 UPC-A，其余 {{ pendingTwelveDigitPrompt.upcInvalidCount }} 条按 EAN-13 自动补齐第 13 位校验码</span>
+              <strong>智能分流（按末位校验区分 · 需生成后核对）</strong>
+              <span>校验符合 UPC-A 的 {{ pendingTwelveDigitPrompt.upcValidCount }} 条保持 12 位 UPC-A，其余 {{ pendingTwelveDigitPrompt.upcInvalidCount }} 条按 EAN-13 自动补第 13 位校验码</span>
+              <small class="tag-warn">注意：12 位 EAN-13 本体约有 10% 概率末位偶然满足 UPC 校验而被判为 UPC-A，请在生成后核对制式标签</small>
             </button>
 
             <button type="button" class="disambiguate-choice" @click="resolveTwelveDigitPrompt('UPC')">
@@ -1509,7 +1430,7 @@ async function executeBatchExport(): Promise<void> {
 
           <!-- 分辨率倍率 (针对位图格式) -->
           <div class="modal-section" v-if="exportConfig.format !== 'svg'">
-            <label class="section-title">位图清晰度 / 像素倍率</label>
+            <label class="section-title">位图清晰度 / 像素倍率 <small style="font-weight: 400; color: #6b7280;">（背景色沿用各条码生成时设置）</small></label>
             <div class="pill-group">
               <label class="pill-option" :class="{ active: exportConfig.scale === 1 }">
                 <input type="radio" :value="1" v-model="exportConfig.scale" />

@@ -1,13 +1,13 @@
-Verification notes — 2026-12-04 (v0.1.2 r2 review fixes)
+Verification notes — 2026-12-04 (v0.1.3 r3 review fixes)
 
-1. Automated checks executed:
-   - `pnpm test`: 4 test files, 24 tests passed (barcode, exporter-backup, printer, updater).
-   - `pnpm build` (`vue-tsc --noEmit && vite build`, including `tests/**/*.ts`): passed.
-   - `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo check`: passed.
+1. Automated checks:
+   - `pnpm test`: Vitest suite covering barcode, exporter-backup (including streaming folder/ZIP pipelines, empty section & future version rejection), printer, updater (including check/download/cancel/watchdog/relaunch mocks), and CI minisign verification script.
+   - `pnpm build` (`vue-tsc --noEmit && vite build`, including `tests/**/*.ts`): type check & production bundle.
+   - `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo check`, and `pnpm tauri build --no-bundle`: Rust & Tauri desktop smoke build.
 
-2. Pending manual desktop verification (requires interactive Tauri window / printer / GitHub Release):
+2. Pending manual desktop verification (requires interactive Tauri window / printer / published GitHub Release):
    - Tauri FS plugin scope verification: confirm writing to an unselected path without dialog authorization is rejected.
-   - Desktop physical/PDF printing output verification (PrintModal Teleport + dynamic @page margins + critical scannability confirmation).
-   - Folder batch export incremental write & partial failure reporting.
-   - GitHub Releases updater end-to-end check, download, Ed25519 signature verification (verified in CI workflow), and relaunch flow.
-   - External browser fallback link behavior in UpdateModal (or copying release URL).
+   - Desktop physical/PDF printing output verification (PrintModal Teleport + dynamic @page style + Ctrl+P gate + critical scannability confirmation).
+   - Folder batch export incremental write & partial failure UI flow.
+   - GitHub Releases updater end-to-end check, download, Ed25519 signature verification (old pubkey continuity with v0.1.2), cancel, and relaunch flow.
+   - External browser fallback link behavior in UpdateModal (primary path is copying URL to clipboard).

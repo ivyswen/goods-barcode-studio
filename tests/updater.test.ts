@@ -1,5 +1,35 @@
-import { describe, expect, it } from "vitest";
-import { formatByteSize, shouldNotifyUpdate, withTimeout } from "../src/utils/updater";
+import { describe, expect, it, vi } from "vitest";
+import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
+
+const mocks = vi.hoisted(() => ({
+  isTauri: true,
+  checkMock: vi.fn(),
+  relaunchMock: vi.fn(),
+}));
+
+vi.mock("../src/utils/PlatformConstants", () => ({
+  get IS_TAURI() {
+    return mocks.isTauri;
+  },
+}));
+
+vi.mock("@tauri-apps/plugin-updater", () => ({
+  check: mocks.checkMock,
+}));
+
+vi.mock("@tauri-apps/plugin-process", () => ({
+  relaunch: mocks.relaunchMock,
+}));
+
+import {
+  UpdateCanceledError,
+  checkForAppUpdate,
+  downloadAndInstallAppUpdate,
+  formatByteSize,
+  shouldNotifyUpdate,
+  withTimeout,
+} from "../src/utils/updater";
+import { formatReleaseNotes, verifyMinisignSignature } from "../scripts/verify-updater-sig.mjs";
 
 describe("updater helpers", () => {
   it("respects skipped version unless manual recheck includes skipped versions", () => {
@@ -21,5 +51,126 @@ describe("updater helpers", () => {
     await expect(
       withTimeout(new Promise(() => {}), 20, "检查更新超时")
     ).rejects.toThrow("检查更新超时");
+  });
+});
+
+describe("updater state machine & flows", () => {
+  it("routes checkForAppUpdate across unsupported, up-to-date, skipped, and available", async () => {
+    mocks.isTauri = false;
+    expect((await checkForAppUpdate()).status).toBe("unsupported");
+
+    mocks.isTauri = true;
+    mocks.checkMock.mockResolvedValueOnce(null);
+    expect((await checkForAppUpdate()).status).toBe("up-to-date");
+
+    const fakeUpdate = {
+      version: "0.2.0",
+      currentVersion: "0.1.3",
+      date: "2026-12-04",
+      body: "notes",
+      downloadAndInstall: vi.fn(),
+    } as unknown as Update;
+
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => "0.2.0"),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+
+    mocks.checkMock.mockResolvedValueOnce(fakeUpdate);
+    expect((await checkForAppUpdate(false)).status).toBe("skipped");
+
+    mocks.checkMock.mockResolvedValueOnce(fakeUpdate);
+    expect((await checkForAppUpdate(true)).status).toBe("available");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("reports download progress and returns warning instead of error when relaunch fails", async () => {
+    const events: string[] = [];
+    mocks.relaunchMock.mockRejectedValueOnce(new Error("relaunch blocked"));
+
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+
+    const fakeUpdate = {
+      downloadAndInstall: async (cb: (e: DownloadEvent) => void) => {
+        cb({ event: "Started", data: { contentLength: 100 } });
+        cb({ event: "Progress", data: { chunkLength: 50 } });
+        cb({ event: "Finished" });
+      },
+    } as unknown as Update;
+
+    const res = await downloadAndInstallAppUpdate(fakeUpdate, (p) => {
+      events.push(`${p.phase}:${p.percent}`);
+    });
+
+    expect(events).toEqual(["started:0", "downloading:50", "installing:100"]);
+    expect(res.relaunched).toBe(false);
+    expect(res.warning).toContain("手动关闭并重新打开");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("supports download stall watchdog timeout and user cancellation via AbortSignal", async () => {
+    const hangingUpdate = {
+      downloadAndInstall: () => new Promise<void>(() => {}),
+    } as unknown as Update;
+
+    await expect(
+      downloadAndInstallAppUpdate(hangingUpdate, undefined, { stallTimeoutMs: 25 })
+    ).rejects.toThrow(/下载更新超时/);
+
+    const ac = new AbortController();
+    const pending = downloadAndInstallAppUpdate(hangingUpdate, undefined, {
+      stallTimeoutMs: 5000,
+      signal: ac.signal,
+    });
+    ac.abort();
+    await expect(pending).rejects.toBeInstanceOf(UpdateCanceledError);
+  });
+});
+
+describe("CI minisign verifier & release notes formatter", () => {
+  it("verifies valid ED (blake2b512) minisign signatures and rejects mismatched keyIds or tampered payloads", () => {
+    const pubB64 =
+      "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IFRFU1QKUldRQkFnTUVCUVlIQ0ZkRHAvM3hMVzNrTDZ1aTdhdjQ3czdncGpiTzBFSHBtajQ1VXc4Wjg0bW0K";
+    const sigB64 =
+      "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZwpSVVFCQWdNRUJRWUhDUHFKQjd0QnZDcC9CN01FTXBMY2dPKzI0Y3VnR0RFNzd2MXhtdVV0YlVzRDgvMDhRNkttL05sRldXNXNrWElzS3JQQU9NTzFXUllidkQ3T25xSWhvQU09CnRydXN0ZWQgY29tbWVudDogdHMKQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE9PQo=";
+    const wrongSigB64 =
+      "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZwpSVVQvLy8vLy8vLy8vL3FKQjd0QnZDcC9CN01FTXBMY2dPKzI0Y3VnR0RFNzd2MXhtdVV0YlVzRDgvMDhRNkttL05sRldXNXNrWElzS3JQQU9NTzFXUllidkQ3T25xSWhvQU09Cg==";
+
+    const encoder = new TextEncoder();
+    const data = encoder.encode("installer-binary-content");
+
+    const verified = verifyMinisignSignature(pubB64, sigB64, data);
+    expect(verified.ok).toBe(true);
+    expect(verified.alg).toBe("ED");
+    expect(verified.keyIdHex).toBe("0102030405060708");
+
+    expect(() => verifyMinisignSignature(pubB64, sigB64, encoder.encode("tampered"))).toThrow(/FAILED/);
+    expect(() => verifyMinisignSignature(pubB64, wrongSigB64, data)).toThrow(/key ID mismatch/);
+  });
+
+  it("filters internal commit prefixes and formats user-facing release notes", () => {
+    const notes = formatReleaseNotes(
+      [
+        "chore(updater): 更新签名公钥",
+        "ci(workflow): 修复 CI 配置",
+        "feat(print): 增加可扫性确认门禁",
+        "fix(export): 统一文件夹与 ZIP 导出流水线",
+      ].join("\n"),
+      "0.1.3"
+    );
+
+    expect(notes).not.toContain("chore");
+    expect(notes).not.toContain("ci(workflow)");
+    expect(notes).toContain("- 增加可扫性确认门禁");
+    expect(notes).toContain("- 统一文件夹与 ZIP 导出流水线");
+
+    expect(formatReleaseNotes("chore: internal\nci: bump", "0.1.3")).toContain("体验优化与稳定性提升");
   });
 });

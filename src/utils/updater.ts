@@ -30,6 +30,19 @@ export interface UpdateInstallResult {
 }
 
 export const UPDATE_CHECK_TIMEOUT_MS = 15000;
+export const UPDATE_DOWNLOAD_STALL_TIMEOUT_MS = 30000;
+
+export class UpdateCanceledError extends Error {
+  constructor(message: string = "已取消本次更新等待。") {
+    super(message);
+    this.name = "UpdateCanceledError";
+  }
+}
+
+export interface UpdateInstallOptions {
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+}
 
 export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -144,38 +157,101 @@ export async function checkForAppUpdate(
  */
 export async function downloadAndInstallAppUpdate(
   update: Update,
-  onProgress?: (progress: UpdateDownloadProgress) => void
+  onProgress?: (progress: UpdateDownloadProgress) => void,
+  options?: UpdateInstallOptions
 ): Promise<UpdateInstallResult> {
+  const stallTimeoutMs = options?.stallTimeoutMs ?? UPDATE_DOWNLOAD_STALL_TIMEOUT_MS;
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new UpdateCanceledError();
+  }
+
   let downloadedBytes = 0;
   let totalBytes: number | null = null;
+  let settled = false;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
-  await update.downloadAndInstall((event: DownloadEvent) => {
-    if (event.event === "Started") {
-      totalBytes = event.data.contentLength ?? null;
-      downloadedBytes = 0;
-      onProgress?.({
-        downloadedBytes,
-        totalBytes,
-        percent: totalBytes ? 0 : null,
-        phase: "started",
-      });
-    } else if (event.event === "Progress") {
-      downloadedBytes += event.data.chunkLength;
-      const percent = totalBytes && totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : null;
-      onProgress?.({
-        downloadedBytes,
-        totalBytes,
-        percent,
-        phase: "downloading",
-      });
-    } else if (event.event === "Finished") {
-      onProgress?.({
-        downloadedBytes,
-        totalBytes,
-        percent: 100,
-        phase: "installing",
-      });
-    }
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = (): void => {
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const resetStallWatchdog = (): void => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error("下载更新超时（长时间未收到数据响应），请检查网络或手动前往 GitHub Releases 下载。"));
+      }, stallTimeoutMs);
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new UpdateCanceledError());
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    resetStallWatchdog();
+
+    update
+      .downloadAndInstall((event: DownloadEvent) => {
+        if (settled) return;
+
+        if (event.event === "Started") {
+          resetStallWatchdog();
+          totalBytes = event.data.contentLength ?? null;
+          downloadedBytes = 0;
+          onProgress?.({
+            downloadedBytes,
+            totalBytes,
+            percent: totalBytes ? 0 : null,
+            phase: "started",
+          });
+        } else if (event.event === "Progress") {
+          resetStallWatchdog();
+          downloadedBytes += event.data.chunkLength;
+          const percent =
+            totalBytes && totalBytes > 0 ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)) : null;
+          onProgress?.({
+            downloadedBytes,
+            totalBytes,
+            percent,
+            phase: "downloading",
+          });
+        } else if (event.event === "Finished") {
+          if (stallTimer) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+          onProgress?.({
+            downloadedBytes,
+            totalBytes,
+            percent: 100,
+            phase: "installing",
+          });
+        }
+      })
+      .then(
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
   });
 
   clearSkippedUpdateVersion();

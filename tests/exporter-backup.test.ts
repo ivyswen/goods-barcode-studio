@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import JSZip from "jszip";
 import {
   buildBatchExportFiles,
+  buildBatchZipBytes,
   escapeCsvCell,
+  exportBatchToFolder,
   formatFileNameBody,
   generateCsvManifest,
   resolveUniqueBaseName,
@@ -103,17 +106,128 @@ describe("exporter filename sanitization, collision guard & CSV safety", () => {
     expect(result.files[0].blob).toBeUndefined();
     expect(result.manifestEntries.length).toBe(2);
   });
+
+  it("streams folder export via single pipeline and reports exact X/Y write failure", async () => {
+    const written = new Map<string, Uint8Array>();
+    const dirs: string[] = [];
+    const items = [
+      {
+        id: "1",
+        name: "品A",
+        value: "6921234567890",
+        format: "EAN13",
+        svg: "<svg width=\"100\" height=\"50\"></svg>",
+        createdAt: "2026-01-01",
+      },
+      {
+        id: "2",
+        name: "品B",
+        value: "6921234567906",
+        format: "EAN13",
+        svg: "<svg width=\"100\" height=\"50\"></svg>",
+        createdAt: "2026-01-01",
+      },
+    ];
+
+    const okSummary = await exportBatchToFolder(
+      items,
+      {
+        format: "svg",
+        scale: 2,
+        namingPattern: "name-code",
+        includeCsv: true,
+        includeJson: false,
+        backgroundColor: "#ffffff",
+      },
+      {
+        baseDir: "C:\\out\\",
+        ensureDir: async (d) => {
+          dirs.push(d);
+        },
+        writeFile: async (p, bytes) => {
+          written.set(p, bytes);
+        },
+      }
+    );
+
+    expect(okSummary.totalFilesWritten).toBe(3);
+    expect(written.has("C:\\out/品A_6921234567890.svg")).toBe(true);
+    expect(written.has("C:\\out/品B_6921234567906.svg")).toBe(true);
+    expect(written.has("C:\\out/商品条形码清单.csv")).toBe(true);
+
+    let callCount = 0;
+    await expect(
+      exportBatchToFolder(
+        items,
+        {
+          format: "svg",
+          scale: 2,
+          namingPattern: "name-code",
+          includeCsv: true,
+          includeJson: false,
+          backgroundColor: "#ffffff",
+        },
+        {
+          baseDir: "C:\\out",
+          ensureDir: async () => {},
+          writeFile: async () => {
+            callCount += 1;
+            if (callCount === 2) throw new Error("disk full");
+          },
+        }
+      )
+    ).rejects.toThrow(/第 2\/3 个文件.*前 1 个文件已写入.*disk full/);
+  });
+
+  it("streams SVG export directly into a valid ZIP archive", async () => {
+    const zipResult = await buildBatchZipBytes(
+      [
+        {
+          id: "1",
+          name: "品A",
+          value: "6921234567890",
+          format: "EAN13",
+          svg: "<svg width=\"100\" height=\"50\"></svg>",
+          createdAt: "2026-01-01",
+        },
+      ],
+      {
+        format: "svg",
+        scale: 2,
+        namingPattern: "code",
+        includeCsv: true,
+        includeJson: true,
+        backgroundColor: "#ffffff",
+      }
+    );
+
+    const loaded = await JSZip.loadAsync(zipResult.zipBytes);
+    expect(Object.keys(loaded.files).sort()).toEqual([
+      "6921234567890.svg",
+      "商品条形码清单.csv",
+      "清单数据.json",
+    ]);
+  });
 });
 
 describe("backup schema validation & migration", () => {
-  it("rejects arbitrary JSON lacking app/version, incompatible major version, or valid sections", () => {
+  it("rejects arbitrary JSON lacking app/version, incompatible versions, empty sections, or invalid sections", () => {
     expect(() => parseAndValidateBackup("{}")).toThrow();
     expect(() => parseAndValidateBackup('{"foo":"bar"}')).toThrow();
-    expect(() => parseAndValidateBackup(JSON.stringify({ app: "other", version: "0.1.2", uiSettings: {} }))).toThrow();
-    expect(() => parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "0.1.2" }))).toThrow();
+    expect(() => parseAndValidateBackup(JSON.stringify({ app: "other", version: "0.1.3", uiSettings: { showText: true } }))).toThrow();
+    expect(() => parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "0.1.3" }))).toThrow();
     expect(() =>
-      parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "1.0.0", uiSettings: {} }))
-    ).toThrow(/主版本号/);
+      parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "1.0.0", uiSettings: { showText: true } }), "0.1.3")
+    ).toThrow(/高于当前软件兼容版本/);
+    expect(() =>
+      parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "0.2.0", uiSettings: { showText: true } }), "0.1.3")
+    ).toThrow(/高于当前软件兼容版本/);
+    expect(() =>
+      parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "0.1.3", uiSettings: {} }), "0.1.3")
+    ).toThrow(/空对象/);
+    expect(() =>
+      parseAndValidateBackup(JSON.stringify({ app: APP_ID, version: "0.1.3", printSettings: {} }), "0.1.3")
+    ).toThrow(/空对象/);
   });
 
   it("sanitizes injected colors/numbers, migrates legacy gapMm, and reports adjusted count", () => {

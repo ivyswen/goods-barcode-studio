@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed } from "vue";
+import { ref, computed, onBeforeUnmount } from "vue";
 import { IS_TAURI } from "../utils/PlatformConstants";
 import { copyTextToClipboard } from "../utils/exporter";
 import {
   GITHUB_RELEASES_URL,
+  UpdateCanceledError,
   formatByteSize,
   downloadAndInstallAppUpdate,
   type UpdateCheckResult,
@@ -30,6 +31,7 @@ const isUpdating = ref<boolean>(false);
 const updateError = ref<string>("");
 const updateNotice = ref<string>("");
 const copiedReleaseUrl = ref<boolean>(false);
+let activeAbortController: AbortController | null = null;
 const progress = ref<UpdateDownloadProgress>({
   downloadedBytes: 0,
   totalBytes: null,
@@ -57,30 +59,63 @@ async function handleInstall(): Promise<void> {
   const update = props.updateResult?.update;
   if (!update || isUpdating.value) return;
 
+  activeAbortController?.abort();
+  const controller = new AbortController();
+  activeAbortController = controller;
+
   isUpdating.value = true;
   updateError.value = "";
   updateNotice.value = "";
   progress.value = {
     downloadedBytes: 0,
     totalBytes: null,
-    percent: 0,
+    percent: null,
     phase: "started",
   };
 
   try {
-    const result = await downloadAndInstallAppUpdate(update, (p) => {
-      progress.value = p;
-    });
+    const result = await downloadAndInstallAppUpdate(
+      update,
+      (p) => {
+        progress.value = p;
+      },
+      { signal: controller.signal }
+    );
     if (!result.relaunched && result.warning) {
       updateNotice.value = result.warning;
     }
   } catch (err) {
-    console.error("自动更新失败:", err);
-    updateError.value = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
+    if (err instanceof UpdateCanceledError) {
+      updateNotice.value = err.message;
+    } else {
+      console.error("自动更新失败:", err);
+      updateError.value = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
+    }
   } finally {
-    isUpdating.value = false;
+    if (activeAbortController === controller) {
+      activeAbortController = null;
+      isUpdating.value = false;
+    }
   }
 }
+
+function handleCancelDownload(): void {
+  if (!isUpdating.value || progress.value.phase === "installing") return;
+  activeAbortController?.abort();
+}
+
+function handleClose(): void {
+  if (isUpdating.value && progress.value.phase === "installing") return;
+  if (isUpdating.value) {
+    activeAbortController?.abort();
+  }
+  emit("close");
+}
+
+onBeforeUnmount(() => {
+  activeAbortController?.abort();
+  activeAbortController = null;
+});
 
 function handleSkip(): void {
   const ver = props.updateResult?.version;
@@ -102,14 +137,14 @@ async function copyReleaseUrl(): Promise<void> {
 </script>
 
 <template>
-  <div v-if="isOpen" class="modal-overlay" @click.self="!isUpdating && emit('close')">
+  <div v-if="isOpen" class="modal-overlay" @click.self="handleClose">
     <div class="modal-card update-modal-card">
       <div class="modal-header">
         <div>
           <p class="eyebrow">GITHUB RELEASE AUTO-UPDATER</p>
           <h3>软件版本与自动更新</h3>
         </div>
-        <button class="modal-close" :disabled="isUpdating" @click="emit('close')">×</button>
+        <button class="modal-close" :disabled="isUpdating && progress.phase === 'installing'" @click="handleClose">×</button>
       </div>
 
       <div class="modal-body">
@@ -149,11 +184,16 @@ async function copyReleaseUrl(): Promise<void> {
 
         <div v-if="isUpdating" class="export-progress-wrap" style="margin-top: 14px;">
           <div class="progress-bar-bg">
-            <div class="progress-bar-fill" :style="{ width: `${progress.percent ?? 35}%` }"></div>
+            <div
+              class="progress-bar-fill"
+              :class="{ 'is-indeterminate': progress.percent === null }"
+              :style="progress.percent !== null ? { width: `${progress.percent}%` } : undefined"
+            ></div>
           </div>
           <div class="progress-info">
             <span>{{ progressLabel }}</span>
             <b v-if="progress.percent !== null">{{ progress.percent }}%</b>
+            <b v-else>传输中</b>
           </div>
         </div>
 
@@ -178,12 +218,12 @@ async function copyReleaseUrl(): Promise<void> {
 
         <div class="update-fallback-row">
           <span>手动下载兜底（请下载带签名的 <code>*-setup.exe</code>）：</span>
+          <button type="button" class="btn-micro" @click="copyReleaseUrl">
+            {{ copiedReleaseUrl ? "已复制链接" : "复制下载地址 (推荐浏览器打开)" }}
+          </button>
           <a :href="GITHUB_RELEASES_URL" target="_blank" rel="noopener noreferrer">
             GitHub Releases
           </a>
-          <button type="button" class="btn-micro" @click="copyReleaseUrl">
-            {{ copiedReleaseUrl ? "已复制链接" : "复制下载地址" }}
-          </button>
         </div>
       </div>
 
@@ -192,7 +232,19 @@ async function copyReleaseUrl(): Promise<void> {
           <button class="text-button" :disabled="isUpdating" @click="handleSkip" style="margin-right: auto;">
             跳过此版本
           </button>
-          <button class="button button-secondary" :disabled="isUpdating" @click="emit('close')">
+          <button
+            v-if="isUpdating && progress.phase !== 'installing'"
+            class="button button-secondary"
+            @click="handleCancelDownload"
+          >
+            取消等待
+          </button>
+          <button
+            v-else
+            class="button button-secondary"
+            :disabled="isUpdating"
+            @click="handleClose"
+          >
             稍后提醒
           </button>
           <button class="button button-primary" :disabled="isUpdating" @click="handleInstall">
@@ -208,7 +260,7 @@ async function copyReleaseUrl(): Promise<void> {
           >
             {{ checking ? "检查中…" : "重新检查" }}
           </button>
-          <button class="button button-primary" @click="emit('close')">关闭</button>
+          <button class="button button-primary" @click="handleClose">关闭</button>
         </template>
       </div>
     </div>

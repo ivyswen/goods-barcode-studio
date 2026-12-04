@@ -45,6 +45,31 @@ describe("sheet presets and layout validation", () => {
     expect(validation.requiredWidthMm).toBeCloseTo(209.9, 1);
   });
 
+  it("validates independent explicit sheet geometry without reading dimensions from presets", () => {
+    const customA4: PrintOptions = {
+      ...DEFAULT_PRINT_CONFIG,
+      presetId: "custom",
+      category: "sheet",
+      sheetType: "A4",
+      paperWidthMm: 210,
+      paperHeightMm: 297,
+      widthMm: 60,
+      heightMm: 40,
+      cols: 3,
+      rows: 6,
+      gapHorizontalMm: 5,
+      gapVerticalMm: 4,
+      pageMarginTopMm: 10,
+      pageMarginLeftMm: 8,
+      paddingMm: 2,
+    };
+    const res = validateSheetLayout(customA4);
+    expect(res.valid).toBe(true);
+    // 8*2 + 3*60 + 2*5 = 206 <= 210; 10*2 + 6*40 + 5*4 = 280 <= 297
+    expect(res.requiredWidthMm).toBe(206);
+    expect(res.requiredHeightMm).toBe(280);
+  });
+
   it("validates all built-in sheet presets against independent ISO paper dimensions", () => {
     const isoBounds: Record<"A4" | "A5", { w: number; h: number }> = {
       A4: { w: 210, h: 297 },

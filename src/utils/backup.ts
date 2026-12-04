@@ -372,10 +372,24 @@ export function sanitizePrintSettings(raw: unknown): PrintSettingsPayload {
 
 const SUPPORTED_BACKUP_MAJOR = 0;
 
+function isBackupVersionCompatible(backupVersion: string, currentVersion: string): boolean {
+  const [bMajor, bMinor] = backupVersion.split(".").map(Number);
+  if (bMajor > SUPPORTED_BACKUP_MAJOR) return false;
+  if (/^\d+\.\d+\.\d+$/.test(currentVersion)) {
+    const [cMajor, cMinor] = currentVersion.split(".").map(Number);
+    if (bMajor > cMajor) return false;
+    if (bMajor === cMajor && bMinor > cMinor) return false;
+  }
+  return true;
+}
+
 /**
- * 严格校验导入的配置备份 JSON，防止非本应用 JSON、不兼容主版本或字段注入污染本地状态
+ * 严格校验导入的配置备份 JSON，防止非本应用 JSON、不兼容版本、空段或字段注入污染本地状态
  */
-export function parseAndValidateBackup(jsonText: string): ValidatedBackup {
+export function parseAndValidateBackup(
+  jsonText: string,
+  currentVersion: string = APP_VERSION
+): ValidatedBackup {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
@@ -395,15 +409,24 @@ export function parseAndValidateBackup(jsonText: string): ValidatedBackup {
     throw new Error("备份文件缺少有效的版本号字段。");
   }
 
-  const [backupMajor] = parsed.version.split(".").map(Number);
-  if (backupMajor > SUPPORTED_BACKUP_MAJOR) {
-    throw new Error(`备份文件版本（v${parsed.version}）的主版本号高于当前支持范围（0.x.x），请先升级软件后再导入。`);
+  if (!isBackupVersionCompatible(parsed.version, currentVersion)) {
+    throw new Error(
+      `备份文件版本（v${parsed.version}）高于当前软件兼容版本（v${currentVersion}），请先升级软件后再导入。`
+    );
   }
 
-  const hasUi = isPlainObject(parsed.uiSettings);
-  const hasPrint = isPlainObject(parsed.printSettings);
+  const rawUi = parsed.uiSettings;
+  const rawPrint = parsed.printSettings;
+  const hasUi = isPlainObject(rawUi);
+  const hasPrint = isPlainObject(rawPrint);
   if (!hasUi && !hasPrint) {
     throw new Error("备份文件中未包含有效的界面设置或打印设置。");
+  }
+  if (hasUi && Object.keys(rawUi).length === 0) {
+    throw new Error("备份文件中的界面设置（uiSettings）为空对象，已取消导入以防覆盖当前配置。");
+  }
+  if (hasPrint && Object.keys(rawPrint).length === 0) {
+    throw new Error("备份文件中的打印设置（printSettings）为空对象，已取消导入以防覆盖当前配置。");
   }
 
   const adjustedFields: string[] = [];
@@ -413,12 +436,12 @@ export function parseAndValidateBackup(jsonText: string): ValidatedBackup {
   };
 
   if (hasUi) {
-    const uiRes = sanitizeUiSettingsWithStats(parsed.uiSettings);
+    const uiRes = sanitizeUiSettingsWithStats(rawUi);
     result.uiSettings = uiRes.value;
     adjustedFields.push(...uiRes.adjustedFields);
   }
   if (hasPrint) {
-    const printRes = sanitizePrintSettingsWithStats(parsed.printSettings);
+    const printRes = sanitizePrintSettingsWithStats(rawPrint);
     result.printSettings = printRes.value;
     adjustedFields.push(...printRes.adjustedFields);
   }
