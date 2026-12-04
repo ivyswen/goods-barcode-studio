@@ -44,7 +44,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMzRjA0QzBDMDU4NzJBMkQKUldRdEtvY0ZERXp3dzV2c2xLR1Q0OWNQQ0pMRjU5RDlJSjZvL2JCdzFSTVJENWJ0VXZLZi9xNkkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQxODk2MUI3QjkxQzJFN0EKUldSNkxoeTV0MkdKMGRnRml2RTJucHI5WW9jcFhKWlBKR25xSDZ4cE16K2w2cjdubG1CdFVidmQK",
       "endpoints": [
         "https://github.com/ivyswen/goods-barcode-studio/releases/latest/download/latest.json"
       ]
