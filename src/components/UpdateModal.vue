@@ -28,8 +28,10 @@ const emit = defineEmits<{
 }>();
 
 const isUpdating = ref<boolean>(false);
+const downloadDetached = ref<boolean>(false);
 const updateError = ref<string>("");
 const updateNotice = ref<string>("");
+const cancelNotice = ref<string>("");
 const copiedReleaseUrl = ref<boolean>(false);
 let activeAbortController: AbortController | null = null;
 const progress = ref<UpdateDownloadProgress>({
@@ -57,7 +59,7 @@ const progressLabel = computed<string>(() => {
 
 async function handleInstall(): Promise<void> {
   const update = props.updateResult?.update;
-  if (!update || isUpdating.value) return;
+  if (!update || isUpdating.value || downloadDetached.value) return;
 
   activeAbortController?.abort();
   const controller = new AbortController();
@@ -66,6 +68,7 @@ async function handleInstall(): Promise<void> {
   isUpdating.value = true;
   updateError.value = "";
   updateNotice.value = "";
+  cancelNotice.value = "";
   progress.value = {
     downloadedBytes: 0,
     totalBytes: null,
@@ -86,10 +89,15 @@ async function handleInstall(): Promise<void> {
     }
   } catch (err) {
     if (err instanceof UpdateCanceledError) {
-      updateNotice.value = err.message;
+      downloadDetached.value = true;
+      cancelNotice.value = err.message;
     } else {
       console.error("自动更新失败:", err);
-      updateError.value = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
+      const msg = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
+      if (msg.includes("超时")) {
+        downloadDetached.value = true;
+      }
+      updateError.value = msg;
     }
   } finally {
     if (activeAbortController === controller) {
@@ -197,6 +205,11 @@ async function copyReleaseUrl(): Promise<void> {
           </div>
         </div>
 
+        <div v-if="cancelNotice" class="print-alert print-alert-warn" style="margin-top: 12px;">
+          <strong>已停止等待更新</strong>
+          <p>{{ cancelNotice }}</p>
+        </div>
+
         <div v-if="updateNotice" class="update-state-box update-state-ok" style="margin-top: 12px;">
           <strong>安装完成</strong>
           <p>{{ updateNotice }}</p>
@@ -217,13 +230,22 @@ async function copyReleaseUrl(): Promise<void> {
         </label>
 
         <div class="update-fallback-row">
-          <span>手动下载兜底（请下载带签名的 <code>*-setup.exe</code>）：</span>
-          <button type="button" class="btn-micro" @click="copyReleaseUrl">
-            {{ copiedReleaseUrl ? "已复制链接" : "复制下载地址 (推荐浏览器打开)" }}
-          </button>
-          <a :href="GITHUB_RELEASES_URL" target="_blank" rel="noopener noreferrer">
-            GitHub Releases
-          </a>
+          <span class="update-fallback-label" title="请下载带签名的 *-setup.exe 安装包">
+            手动下载（请选 <code>*-setup.exe</code>）：
+          </span>
+          <div class="update-fallback-actions">
+            <button
+              type="button"
+              class="btn-micro"
+              title="复制 GitHub Releases 地址并在系统浏览器中打开"
+              @click="copyReleaseUrl"
+            >
+              {{ copiedReleaseUrl ? "已复制地址" : "复制下载地址" }}
+            </button>
+            <a :href="GITHUB_RELEASES_URL" target="_blank" rel="noopener noreferrer">
+              GitHub Releases
+            </a>
+          </div>
         </div>
       </div>
 
@@ -237,7 +259,7 @@ async function copyReleaseUrl(): Promise<void> {
             class="button button-secondary"
             @click="handleCancelDownload"
           >
-            取消等待
+            停止等待
           </button>
           <button
             v-else
@@ -247,8 +269,8 @@ async function copyReleaseUrl(): Promise<void> {
           >
             稍后提醒
           </button>
-          <button class="button button-primary" :disabled="isUpdating" @click="handleInstall">
-            {{ isUpdating ? "正在更新中…" : "立即更新并重启" }}
+          <button class="button button-primary" :disabled="isUpdating || downloadDetached" @click="handleInstall">
+            {{ isUpdating ? "正在更新中…" : downloadDetached ? "已停止等待（请重启后再试）" : "立即更新并重启" }}
           </button>
         </template>
         <template v-else>

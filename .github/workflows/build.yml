@@ -22,10 +22,10 @@ on:
         type: string
         default: ''
       is_draft:
-        description: '是否保存为草稿 Draft (不直接公开发布)'
+        description: '是否保存为草稿 Draft (推荐先草稿验证安装包后再公开发布)'
         required: false
         type: boolean
-        default: false
+        default: true
 
 jobs:
   verify:
@@ -115,7 +115,8 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
             echo "should_release=true" >> $GITHUB_OUTPUT
-            echo "draft=false" >> $GITHUB_OUTPUT
+            echo "draft=true" >> $GITHUB_OUTPUT
+            echo "::notice::Tag push builds a Draft Release by default. Verify the installer before publishing to make it live for auto-updaters."
           else
             TAG_NAME="${{ inputs.release_tag }}"
             if [ -z "$TAG_NAME" ]; then

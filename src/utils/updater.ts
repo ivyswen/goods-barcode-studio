@@ -33,7 +33,9 @@ export const UPDATE_CHECK_TIMEOUT_MS = 15000;
 export const UPDATE_DOWNLOAD_STALL_TIMEOUT_MS = 30000;
 
 export class UpdateCanceledError extends Error {
-  constructor(message: string = "已取消本次更新等待。") {
+  constructor(
+    message: string = "已停止等待本次更新（若底层下载已启动，可能仍在后台继续；为防冲突本次会话已禁止重复发起更新，请重启应用后再试）。"
+  ) {
     super(message);
     this.name = "UpdateCanceledError";
   }
@@ -169,6 +171,7 @@ export async function downloadAndInstallAppUpdate(
   let downloadedBytes = 0;
   let totalBytes: number | null = null;
   let settled = false;
+  let abandoned = false;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
   await new Promise<void>((resolve, reject) => {
@@ -185,6 +188,7 @@ export async function downloadAndInstallAppUpdate(
       stallTimer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        abandoned = true;
         cleanup();
         reject(new Error("下载更新超时（长时间未收到数据响应），请检查网络或手动前往 GitHub Releases 下载。"));
       }, stallTimeoutMs);
@@ -193,6 +197,7 @@ export async function downloadAndInstallAppUpdate(
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
+      abandoned = true;
       cleanup();
       reject(new UpdateCanceledError());
     };
@@ -202,7 +207,7 @@ export async function downloadAndInstallAppUpdate(
 
     update
       .downloadAndInstall((event: DownloadEvent) => {
-        if (settled) return;
+        if (settled || abandoned) return;
 
         if (event.event === "Started") {
           resetStallWatchdog();
@@ -240,19 +245,24 @@ export async function downloadAndInstallAppUpdate(
       })
       .then(
         () => {
-          if (settled) return;
+          if (settled || abandoned) return;
           settled = true;
           cleanup();
           resolve();
         },
         (err) => {
-          if (settled) return;
+          if (settled || abandoned) return;
           settled = true;
           cleanup();
           reject(err);
         }
       );
   });
+
+  // 双重保护：若已取消或超时离场，绝不清理跳过记录或触发重启
+  if (abandoned) {
+    throw new UpdateCanceledError();
+  }
 
   clearSkippedUpdateVersion();
   try {

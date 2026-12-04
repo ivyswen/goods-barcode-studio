@@ -48,7 +48,7 @@
 
 ### 4. 自动持久化与换机迁移
 - **自动即时保存**：响应式深度监听常用生成参数、导出习惯与打印模板，即时保存至应用本地 WebView 存储（`localStorage`）。
-- **换电脑一键迁移**：点击顶部「⚙️ 设置/备份」->「导出配置备份包」，在新电脑上导入并通过严格 Schema 校验后即可恢复并同步至打印工作台。
+- **换电脑一键迁移**：点击顶部「⚙️ 设置/备份」->「导出配置备份包」，在新电脑上导入并通过严格 Schema 校验后即可恢复（支持 `0.x` 同次版本及更低版本兼容导入，忽略修订号差异）。
 
 ---
 
@@ -84,7 +84,7 @@ pnpm build
 pnpm tauri build
 ```
 
-打包产物位于 `src-tauri/target/release/bundle/nsis/条码工坊_0.1.3_x64-setup.exe`。
+打包产物位于 `src-tauri/target/release/bundle/nsis/条码工坊_0.1.4_x64-setup.exe`。
 
 ---
 
@@ -106,8 +106,10 @@ src/
   styles.css              # 界面视觉设计、响应式布局与 @media print 隔离样式
   main.ts                 # Vue 应用入口
 tests/                    # Vitest 单元测试
+scripts/
+  verify-updater-sig.mjs  # CI 端更新签名 Ed25519 回验与 latest.json 生成脚本
 src-tauri/
-  capabilities/           # Tauri capabilities 权限配置 (Dialog、FS、Updater、Process)
+  capabilities/           # Tauri 权限配置 (dialog:allow-open/save、fs:default、updater:default、process:allow-restart)
   tauri.conf.json         # 桌面客户端窗口、CSP、Updater 公钥与打包配置
   src/
     lib.rs                # Tauri 插件注册 (Dialog、FS、Process、Updater)

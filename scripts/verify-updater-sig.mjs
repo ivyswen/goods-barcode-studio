@@ -79,9 +79,9 @@ export function verifyMinisignSignature(pubkeyB64, sigB64, data) {
 }
 
 /**
- * 将 Git 提交标题清洗为用户可读的更新日志（过滤内部 chore/ci/test 提交并剥离前缀）
+ * 将 Git 提交标题清洗为用户可读的更新日志（过滤内部 chore/ci/test 提交并剥离前缀），并附带可追溯构建信息
  */
-export function formatReleaseNotes(gitLogOutput, version) {
+export function formatReleaseNotes(gitLogOutput, version, meta) {
   const userFacing = (gitLogOutput || "")
     .split(/\r?\n/)
     .map((line) => line.replace(/^\s*-\s*/, "").trim())
@@ -91,11 +91,17 @@ export function formatReleaseNotes(gitLogOutput, version) {
     .filter((line, idx, arr) => line.length > 0 && arr.indexOf(line) === idx)
     .slice(0, 6);
 
-  if (userFacing.length === 0) {
-    return `条码工坊 v${version} 包含体验优化与稳定性提升，建议升级。`;
-  }
+  const header =
+    userFacing.length === 0
+      ? `条码工坊 v${version} 包含体验优化与稳定性提升，建议升级。`
+      : `条码工坊 v${version} 更新内容：\n${userFacing.map((item) => `- ${item}`).join("\n")}`;
 
-  return `条码工坊 v${version} 更新内容：\n${userFacing.map((item) => `- ${item}`).join("\n")}`;
+  const traceParts = [];
+  if (meta?.commit) traceParts.push(`构建提交：${meta.commit}`);
+  if (meta?.pubkeyId) traceParts.push(`验签公钥：${meta.pubkeyId}`);
+  if (traceParts.length === 0) return header;
+
+  return `${header}\n\n${traceParts.join(" · ")}`;
 }
 
 export function runCli() {
@@ -113,22 +119,30 @@ export function runCli() {
 
   const exeData = fs.readFileSync(exePath);
   const verified = verifyMinisignSignature(pubkeyB64, sigB64, exeData);
-  console.log(`Updater signature verified successfully (alg=${verified.alg}, keyId=${verified.keyIdHex}).`);
+  const displayKeyId = Buffer.from(verified.keyIdHex, "hex").reverse().toString("hex").toUpperCase();
+  console.log(`Updater signature verified successfully (alg=${verified.alg}, keyId=${displayKeyId}).`);
 
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
   const tag = process.env.RELEASE_TAG;
   const repo = process.env.GITHUB_REPOSITORY;
 
   let gitLog = "";
+  let commitShort = (process.env.GITHUB_SHA || "").slice(0, 7);
   try {
     gitLog = execSync("git log -n 12 --pretty=format:\"%s\"", { encoding: "utf8" }).trim();
+    if (!commitShort) {
+      commitShort = execSync("git rev-parse --short HEAD", { encoding: "utf8" }).trim();
+    }
   } catch {
     gitLog = "";
   }
 
   const manifest = {
     version: pkg.version,
-    notes: formatReleaseNotes(gitLog, pkg.version),
+    notes: formatReleaseNotes(gitLog, pkg.version, {
+      commit: commitShort,
+      pubkeyId: displayKeyId,
+    }),
     pub_date: new Date().toISOString(),
     platforms: {
       "windows-x86_64": {

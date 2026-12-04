@@ -115,22 +115,65 @@ describe("updater state machine & flows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("supports download stall watchdog timeout and user cancellation via AbortSignal", async () => {
-    const hangingUpdate = {
-      downloadAndInstall: () => new Promise<void>(() => {}),
+  it("never calls relaunch or clears skipped version if underlying download settles after AbortSignal cancellation or stall timeout", async () => {
+    mocks.relaunchMock.mockClear();
+    const removeItemMock = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(),
+      removeItem: removeItemMock,
+    });
+
+    // 1) 取消后底层 promise 随后 resolve，仍不可触发 relaunch / clearSkipped
+    let resolveDeferred!: () => void;
+    let emitLateFinish!: (e: DownloadEvent) => void;
+    const deferredUpdate = {
+      downloadAndInstall: (cb: (e: DownloadEvent) => void) => {
+        emitLateFinish = cb;
+        return new Promise<void>((resolve) => {
+          resolveDeferred = resolve;
+        });
+      },
+    } as unknown as Update;
+
+    const ac = new AbortController();
+    const progressCalls: string[] = [];
+    const pending = downloadAndInstallAppUpdate(
+      deferredUpdate,
+      (p) => progressCalls.push(p.phase),
+      { stallTimeoutMs: 5000, signal: ac.signal }
+    );
+    ac.abort();
+    await expect(pending).rejects.toBeInstanceOf(UpdateCanceledError);
+
+    emitLateFinish({ event: "Finished" });
+    resolveDeferred();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(progressCalls).toEqual([]);
+    expect(mocks.relaunchMock).not.toHaveBeenCalled();
+    expect(removeItemMock).not.toHaveBeenCalled();
+
+    // 2) 看门狗超时后底层 promise 随后 resolve，同样不可触发 relaunch
+    let resolveStalled!: () => void;
+    const stalledUpdate = {
+      downloadAndInstall: () =>
+        new Promise<void>((resolve) => {
+          resolveStalled = resolve;
+        }),
     } as unknown as Update;
 
     await expect(
-      downloadAndInstallAppUpdate(hangingUpdate, undefined, { stallTimeoutMs: 25 })
+      downloadAndInstallAppUpdate(stalledUpdate, undefined, { stallTimeoutMs: 20 })
     ).rejects.toThrow(/下载更新超时/);
 
-    const ac = new AbortController();
-    const pending = downloadAndInstallAppUpdate(hangingUpdate, undefined, {
-      stallTimeoutMs: 5000,
-      signal: ac.signal,
-    });
-    ac.abort();
-    await expect(pending).rejects.toBeInstanceOf(UpdateCanceledError);
+    resolveStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mocks.relaunchMock).not.toHaveBeenCalled();
+    expect(removeItemMock).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
   });
 });
 
@@ -163,13 +206,15 @@ describe("CI minisign verifier & release notes formatter", () => {
         "feat(print): 增加可扫性确认门禁",
         "fix(export): 统一文件夹与 ZIP 导出流水线",
       ].join("\n"),
-      "0.1.3"
+      "0.1.3",
+      { commit: "1077257", pubkeyId: "C3F04C0C05872A2D" }
     );
 
     expect(notes).not.toContain("chore");
     expect(notes).not.toContain("ci(workflow)");
     expect(notes).toContain("- 增加可扫性确认门禁");
     expect(notes).toContain("- 统一文件夹与 ZIP 导出流水线");
+    expect(notes).toContain("构建提交：1077257 · 验签公钥：C3F04C0C05872A2D");
 
     expect(formatReleaseNotes("chore: internal\nci: bump", "0.1.3")).toContain("体验优化与稳定性提升");
   });

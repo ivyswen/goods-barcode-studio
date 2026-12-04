@@ -51,6 +51,7 @@ export interface BatchExportOptions {
   includeJson: boolean;
   backgroundColor: string;
   onProgress?: (current: number, total: number, message: string) => void;
+  convertFn?: typeof convertBarcode;
 }
 
 export interface BatchStreamResult {
@@ -412,7 +413,8 @@ async function runBatchExportPipeline(
     for (let fIdx = 0; fIdx < formatsToExport.length; fIdx++) {
       const fmt = formatsToExport[fIdx];
       const bg = item.backgroundColor ?? options.backgroundColor;
-      const converted = await convertBarcode(item, fmt, options.scale, bg);
+      const converter = options.convertFn ?? convertBarcode;
+      const converted = await converter(item, fmt, options.scale, bg);
       const fileName = `${baseName}.${converted.extension}`;
       const folder = folders[fIdx];
 
@@ -434,7 +436,7 @@ async function runBatchExportPipeline(
           name: item.name,
           value: item.value,
           format: item.format,
-          fileName: isBoth ? `svg/${fileName}` : fileName,
+          fileName: isBoth ? `svg/${baseName}.svg; png/${baseName}.png` : fileName,
         });
       }
     }
@@ -474,31 +476,7 @@ async function runBatchExportPipeline(
 }
 
 /**
- * 批量编排转换导出文件与清单（内存收集版，供轻量场景或测试复用）
- */
-export async function buildBatchExportFiles(
-  items: BarcodeExportItem[],
-  options: BatchExportOptions
-): Promise<BatchBuildResult> {
-  const files: ExportFileResult[] = [];
-  const summary = await runBatchExportPipeline(items, options, async (file) => {
-    files.push({
-      fileName: file.fileName,
-      folder: file.folder,
-      bytes: file.bytes,
-      mimeType: file.mimeType,
-    });
-  });
-
-  return {
-    files,
-    manifestEntries: summary.manifestEntries,
-    renamedCount: summary.renamedCount,
-  };
-}
-
-/**
- * 流式逐条转换并直接写入本地目标文件夹（单套编排，含失败位置精确定位）
+ * 逐条转换并直接写入本地目标文件夹（含失败位置精确定位）
  */
 export async function exportBatchToFolder(
   items: BarcodeExportItem[],
@@ -529,7 +507,7 @@ export async function exportBatchToFolder(
 }
 
 /**
- * 流式逐条转换并直接喂入 ZIP 归档，避免全量中间数组内存驻留
+ * 逐条转换并直接写入 JSZip 归档（省去全量未压缩文件数组；最终 ZIP 字节仍需在内存中压缩生成）
  */
 export async function buildBatchZipBytes(
   items: BarcodeExportItem[],

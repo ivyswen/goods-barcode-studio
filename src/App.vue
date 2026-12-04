@@ -336,22 +336,26 @@ function applyBackupJson(jsonText: string): void {
   try {
     const validated = parseAndValidateBackup(jsonText);
 
+    const syncedParts: string[] = [];
     if (validated.uiSettings) {
       localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(validated.uiSettings));
       loadSavedUiSettings();
+      syncedParts.push("界面与导出设置");
     }
     if (validated.printSettings) {
       localStorage.setItem(PRINT_CONFIG_STORAGE_KEY, JSON.stringify(validated.printSettings));
       printSettingsRevision.value += 1;
+      syncedParts.push("打印模板");
     }
 
+    const syncedText = syncedParts.join("与");
     if (validated.adjustedCount > 0) {
       setStatus(
-        `已导入配置！其中 ${validated.adjustedCount} 项不兼容或超界字段已自动修正为安全默认值。`,
+        `已导入${syncedText}！其中 ${validated.adjustedCount} 项不兼容或超界字段已自动修正为安全默认值。`,
         "success"
       );
     } else {
-      setStatus("已通过校验并成功导入配置！生成参数、导出偏好与打印模板已同步更新。", "success");
+      setStatus(`已通过校验并成功导入${syncedText}！`, "success");
     }
   } catch (err) {
     console.error("导入配置失败:", err);
@@ -559,26 +563,50 @@ async function executeBatchGeneration(
   try {
     const created: BarcodeItem[] = [];
     const errors: string[] = [];
+    const smartUpcEntries: string[] = [];
+    const smartEanEntries: string[] = [];
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       try {
         let rowPref: "UPC" | "EAN13" | undefined;
+        let isSmartTwelve = false;
         if (twelveDigitPreference === "SMART") {
           const det = detectAutoFormat(row.value);
           if (det.status === "ambiguous_12") {
             rowPref = det.upcValid ? "UPC" : "EAN13";
+            isSmartTwelve = true;
           }
         } else {
           rowPref = twelveDigitPreference;
         }
-        created.push(createItem(row.name, row.value, rowPref));
+        const item = createItem(row.name, row.value, rowPref);
+        created.push(item);
+        if (isSmartTwelve) {
+          if (item.format === "UPC") {
+            smartUpcEntries.push(`第${row.line}行(${item.name}:${item.value})`);
+          } else {
+            smartEanEntries.push(`第${row.line}行(${item.name}:${row.value})`);
+          }
+        }
       } catch (error) {
         errors.push(`第 ${row.line} 行（${row.name}）：${error instanceof Error ? error.message : "生成失败"}`);
       }
       if (i > 0 && i % 25 === 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
+    }
+
+    if (smartUpcEntries.length > 0 || smartEanEntries.length > 0) {
+      const smartSummaryParts: string[] = [];
+      if (smartUpcEntries.length > 0) {
+        smartSummaryParts.push(`判为 UPC-A 共 ${smartUpcEntries.length} 条：${smartUpcEntries.join("、")}`);
+      }
+      if (smartEanEntries.length > 0) {
+        smartSummaryParts.push(`补位为 EAN-13 共 ${smartEanEntries.length} 条：${smartEanEntries.join("、")}`);
+      }
+      const smartMsg = `12 位智能分流核对账目 → ${smartSummaryParts.join("；")}。`;
+      batchNotice.value = batchNotice.value ? `${batchNotice.value} ${smartMsg}` : smartMsg;
     }
 
     if (created.length) {
@@ -670,7 +698,9 @@ async function resolveTwelveDigitPrompt(choice: "UPC" | "EAN13" | "SMART"): Prom
   }
 
   if (prompt.mode === "single") {
-    executeSingleGeneration(choice === "SMART" ? "UPC" : choice);
+    if (choice === "UPC" || choice === "EAN13") {
+      executeSingleGeneration(choice);
+    }
   } else if (prompt.pendingRows) {
     await executeBatchGeneration(prompt.pendingRows, prompt.extraColumnLines ?? [], choice);
   }

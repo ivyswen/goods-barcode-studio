@@ -93,6 +93,25 @@ export interface ScannabilityIssue {
   severity: "critical" | "caution";
 }
 
+export interface PrintGateInput {
+  isOpen: boolean;
+  totalLabelsCount: number;
+  layoutValid: boolean;
+  isOverPrintLimit: boolean;
+  criticalIssuesCount: number;
+  confirmCriticalScannability: boolean;
+}
+
+/**
+ * 统一计算打印可执行门禁（按钮与 Ctrl+P Teleport portal 共用）
+ */
+export function evaluatePrintGate(input: PrintGateInput): boolean {
+  if (!input.isOpen) return false;
+  if (input.totalLabelsCount <= 0 || !input.layoutValid || input.isOverPrintLimit) return false;
+  if (input.criticalIssuesCount > 0 && !input.confirmCriticalScannability) return false;
+  return true;
+}
+
 /**
  * 常用标准标签规格预设
  */

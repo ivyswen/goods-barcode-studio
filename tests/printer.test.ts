@@ -4,6 +4,7 @@ import {
   PAPER_DIMENSIONS,
   PRINT_LIMITS,
   checkLabelScannability,
+  evaluatePrintGate,
   generatePrintStyle,
   paginatePrintItems,
   validateSheetLayout,
@@ -157,5 +158,24 @@ describe("scannability verification", () => {
       roll60
     );
     expect(okIssues).toEqual([]);
+  });
+
+  it("enforces print gate across modal open state, label count, layout validity, limits, and critical confirmation", () => {
+    const base = {
+      isOpen: true,
+      totalLabelsCount: 5,
+      layoutValid: true,
+      isOverPrintLimit: false,
+      criticalIssuesCount: 0,
+      confirmCriticalScannability: false,
+    };
+
+    expect(evaluatePrintGate(base)).toBe(true);
+    expect(evaluatePrintGate({ ...base, isOpen: false })).toBe(false);
+    expect(evaluatePrintGate({ ...base, totalLabelsCount: 0 })).toBe(false);
+    expect(evaluatePrintGate({ ...base, layoutValid: false })).toBe(false);
+    expect(evaluatePrintGate({ ...base, isOverPrintLimit: true })).toBe(false);
+    expect(evaluatePrintGate({ ...base, criticalIssuesCount: 1, confirmCriticalScannability: false })).toBe(false);
+    expect(evaluatePrintGate({ ...base, criticalIssuesCount: 1, confirmCriticalScannability: true })).toBe(true);
   });
 });

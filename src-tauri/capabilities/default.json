@@ -7,12 +7,13 @@
     "core:default",
     "core:window:allow-show",
     "core:window:allow-set-focus",
-    "dialog:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
     "fs:default",
     "fs:allow-write-file",
     "fs:allow-read-text-file",
     "fs:allow-mkdir",
     "updater:default",
-    "process:default"
+    "process:allow-restart"
   ]
 }

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import JSZip from "jszip";
 import {
-  buildBatchExportFiles,
   buildBatchZipBytes,
   escapeCsvCell,
   exportBatchToFolder,
@@ -66,45 +65,65 @@ describe("exporter filename sanitization, collision guard & CSV safety", () => {
     expect(longBody.length).toBeLessThanOrEqual(80);
   });
 
-  it("orchestrates batch SVG export with collision disambiguation and manifests without duplicate blobs", async () => {
-    const result = await buildBatchExportFiles(
-      [
-        {
-          id: "1",
-          name: "测试商品",
-          value: "6921234567890",
-          format: "EAN13",
-          svg: "<svg width=\"100\" height=\"50\"></svg>",
-          createdAt: "2026-01-01",
-        },
-        {
-          id: "2",
-          name: "测试商品",
-          value: "6921234567890",
-          format: "EAN13",
-          svg: "<svg width=\"100\" height=\"50\"></svg>",
-          createdAt: "2026-01-01",
-        },
-      ],
+  it("writes dual-format folder exports with collision disambiguation and manifests listing both SVG and PNG", async () => {
+    const written = new Map<string, Uint8Array>();
+    const dirs: string[] = [];
+    const items = [
       {
-        format: "svg",
+        id: "1",
+        name: "品A",
+        value: "6921234567890",
+        format: "EAN13",
+        svg: "<svg width=\"100\" height=\"50\"></svg>",
+        createdAt: "2026-01-01",
+      },
+      {
+        id: "2",
+        name: "品A",
+        value: "6921234567890",
+        format: "EAN13",
+        svg: "<svg width=\"100\" height=\"50\"></svg>",
+        createdAt: "2026-01-01",
+      },
+    ];
+
+    const summary = await exportBatchToFolder(
+      items,
+      {
+        format: "both",
         scale: 2,
         namingPattern: "name-code",
         includeCsv: true,
         includeJson: true,
         backgroundColor: "#ffffff",
+        convertFn: async (item, fmt) => {
+          const bytes = new TextEncoder().encode(`${fmt}:${item.value}`);
+          return {
+            bytes,
+            blob: new Blob([bytes]),
+            mimeType: fmt === "svg" ? "image/svg+xml" : "image/png",
+            extension: fmt === "jpeg" ? "jpg" : fmt,
+          };
+        },
+      },
+      {
+        baseDir: "C:\\out\\",
+        ensureDir: async (d) => {
+          dirs.push(d);
+        },
+        writeFile: async (p, bytes) => {
+          written.set(p, bytes);
+        },
       }
     );
 
-    expect(result.renamedCount).toBe(1);
-    expect(result.files.map((f) => f.fileName)).toEqual([
-      "测试商品_6921234567890.svg",
-      "测试商品_6921234567890_2.svg",
-      "商品条形码清单.csv",
-      "清单数据.json",
-    ]);
-    expect(result.files[0].blob).toBeUndefined();
-    expect(result.manifestEntries.length).toBe(2);
+    expect(summary.renamedCount).toBe(1);
+    expect(summary.manifestEntries[0].fileName).toBe("svg/品A_6921234567890.svg; png/品A_6921234567890.png");
+    expect(summary.manifestEntries[1].fileName).toBe("svg/品A_6921234567890_2.svg; png/品A_6921234567890_2.png");
+    expect(written.has("C:\\out/svg/品A_6921234567890.svg")).toBe(true);
+    expect(written.has("C:\\out/png/品A_6921234567890_2.png")).toBe(true);
+    expect(written.has("C:\\out/商品条形码清单.csv")).toBe(true);
+    expect(written.has("C:\\out/清单数据.json")).toBe(true);
   });
 
   it("streams folder export via single pipeline and reports exact X/Y write failure", async () => {
@@ -230,7 +249,22 @@ describe("backup schema validation & migration", () => {
     ).toThrow(/空对象/);
   });
 
-  it("sanitizes injected colors/numbers, migrates legacy gapMm, and reports adjusted count", () => {
+  it("allows same-minor different-patch versions and tracks hex whitespace or paper override adjustments", () => {
+    const patchBackup = JSON.stringify({
+      app: APP_ID,
+      version: "0.1.99",
+      uiSettings: { lineColor: " #112233 " },
+    });
+    const patchRes = parseAndValidateBackup(patchBackup, "0.1.3");
+    expect(patchRes.uiSettings?.lineColor).toBe("#112233");
+    expect(patchRes.adjustedFields).toContain("uiSettings.lineColor");
+
+    const devRes = parseAndValidateBackup(
+      JSON.stringify({ app: APP_ID, version: "0.9.0", uiSettings: { showText: false } }),
+      "0.0.0-dev"
+    );
+    expect(devRes.uiSettings?.showText).toBe(false);
+
     const raw = JSON.stringify({
       app: APP_ID,
       version: "0.1.2",
@@ -246,6 +280,8 @@ describe("backup schema validation & migration", () => {
         batchQty: 50000,
         config: {
           category: "sheet",
+          sheetType: "A4",
+          paperWidthMm: 999,
           gapMm: 3.5,
           cols: 3,
           rows: 7,
@@ -253,16 +289,18 @@ describe("backup schema validation & migration", () => {
       },
     });
 
-    const parsed = parseAndValidateBackup(raw);
+    const parsed = parseAndValidateBackup(raw, "0.1.3");
     expect(parsed.uiSettings?.selectedFormat).toBe("auto");
     expect(parsed.uiSettings?.barWidth).toBe(4);
     expect(parsed.uiSettings?.lineColor).toBe("#111827");
     expect(parsed.uiSettings?.autoCheckUpdate).toBe(false);
     expect(parsed.uiSettings?.exportConfig.scale).toBe(2);
     expect(parsed.printSettings?.batchQty).toBe(999);
+    expect(parsed.printSettings?.config.paperWidthMm).toBe(210);
     expect(parsed.printSettings?.config.gapHorizontalMm).toBe(3.5);
     expect(parsed.printSettings?.config.gapVerticalMm).toBe(3.5);
-    expect(parsed.adjustedCount).toBeGreaterThanOrEqual(5);
+    expect(parsed.adjustedCount).toBeGreaterThanOrEqual(6);
     expect(parsed.adjustedFields).toContain("uiSettings.selectedFormat");
+    expect(parsed.adjustedFields).toContain("printSettings.config.paperWidthMm");
   });
 });

@@ -15,6 +15,7 @@ import {
   PAPER_DIMENSIONS,
   PRINT_LIMITS,
   MAX_PRINT_LABELS,
+  evaluatePrintGate,
   flattenPrintItems,
   paginatePrintItems,
   validateSheetLayout,
@@ -331,24 +332,32 @@ function nextPage(): void {
 
 const PRINT_STYLE_ID = "dynamic-barcode-print-style";
 
+function handleAfterPrint(): void {
+  syncDynamicPrintStyle();
+}
+
 function removeDynamicPrintStyle(): void {
   const existing = document.getElementById(PRINT_STYLE_ID);
   if (existing && existing.parentNode) {
     existing.parentNode.removeChild(existing);
   }
-  window.removeEventListener("afterprint", removeDynamicPrintStyle);
+  window.removeEventListener("afterprint", handleAfterPrint);
 }
 
 onBeforeUnmount(() => {
   removeDynamicPrintStyle();
 });
 
-const canExecutePrint = computed<boolean>(() => {
-  if (!props.isOpen) return false;
-  if (totalLabelsCount.value === 0 || !layoutValidation.value.valid || isOverPrintLimit.value) return false;
-  if (criticalScannabilityIssues.value.length > 0 && !confirmCriticalScannability.value) return false;
-  return true;
-});
+const canExecutePrint = computed<boolean>(() =>
+  evaluatePrintGate({
+    isOpen: props.isOpen,
+    totalLabelsCount: totalLabelsCount.value,
+    layoutValid: layoutValidation.value.valid,
+    isOverPrintLimit: isOverPrintLimit.value,
+    criticalIssuesCount: criticalScannabilityIssues.value.length,
+    confirmCriticalScannability: confirmCriticalScannability.value,
+  })
+);
 
 function syncDynamicPrintStyle(): void {
   if (!canExecutePrint.value) {
@@ -376,7 +385,8 @@ async function handlePrint(): Promise<void> {
   if (!canExecutePrint.value) return;
 
   syncDynamicPrintStyle();
-  window.addEventListener("afterprint", syncDynamicPrintStyle, { once: true });
+  window.removeEventListener("afterprint", handleAfterPrint);
+  window.addEventListener("afterprint", handleAfterPrint, { once: true });
 
   await nextTick();
   window.print();

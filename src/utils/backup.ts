@@ -145,8 +145,12 @@ function readString(
 }
 
 function readHexColor(value: unknown, fallback: string, fieldKey?: string, adjusted?: string[]): string {
-  if (typeof value === "string" && HEX_COLOR_RE.test(value.trim())) {
-    return value.trim();
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (HEX_COLOR_RE.test(trimmed)) {
+      if (trimmed !== value && fieldKey && adjusted) adjusted.push(fieldKey);
+      return trimmed;
+    }
   }
   if (value !== undefined && fieldKey && adjusted) adjusted.push(fieldKey);
   return fallback;
@@ -277,30 +281,35 @@ export function sanitizePrintSettingsWithStats(raw: unknown): { value: PrintSett
 
   const paperBase = sheetType === "A5" ? PAPER_DIMENSIONS.A5 : PAPER_DIMENSIONS.A4;
 
-  const paperWidthMm =
-    sheetType === "custom"
-      ? readFiniteNumber(
-          rawCfg.paperWidthMm,
-          paperBase.widthMm,
-          PRINT_LIMITS.paperWidthMm.min,
-          PRINT_LIMITS.paperWidthMm.max,
-          false,
-          "printSettings.config.paperWidthMm",
-          adjusted
-        )
-      : paperBase.widthMm;
-  const paperHeightMm =
-    sheetType === "custom"
-      ? readFiniteNumber(
-          rawCfg.paperHeightMm,
-          paperBase.heightMm,
-          PRINT_LIMITS.paperHeightMm.min,
-          PRINT_LIMITS.paperHeightMm.max,
-          false,
-          "printSettings.config.paperHeightMm",
-          adjusted
-        )
-      : paperBase.heightMm;
+  let paperWidthMm = paperBase.widthMm;
+  if (sheetType === "custom") {
+    paperWidthMm = readFiniteNumber(
+      rawCfg.paperWidthMm,
+      paperBase.widthMm,
+      PRINT_LIMITS.paperWidthMm.min,
+      PRINT_LIMITS.paperWidthMm.max,
+      false,
+      "printSettings.config.paperWidthMm",
+      adjusted
+    );
+  } else if (rawCfg.paperWidthMm !== undefined && rawCfg.paperWidthMm !== paperBase.widthMm) {
+    adjusted.push("printSettings.config.paperWidthMm");
+  }
+
+  let paperHeightMm = paperBase.heightMm;
+  if (sheetType === "custom") {
+    paperHeightMm = readFiniteNumber(
+      rawCfg.paperHeightMm,
+      paperBase.heightMm,
+      PRINT_LIMITS.paperHeightMm.min,
+      PRINT_LIMITS.paperHeightMm.max,
+      false,
+      "printSettings.config.paperHeightMm",
+      adjusted
+    );
+  } else if (rawCfg.paperHeightMm !== undefined && rawCfg.paperHeightMm !== paperBase.heightMm) {
+    adjusted.push("printSettings.config.paperHeightMm");
+  }
 
   // 兼容旧版本单一 gapMm 字段
   const legacyGap = typeof rawCfg.gapMm === "number" && Number.isFinite(rawCfg.gapMm) ? rawCfg.gapMm : undefined;

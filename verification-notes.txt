@@ -1,13 +1,13 @@
-Verification notes — 2026-12-04 (v0.1.3 r3 review fixes)
+Verification notes — 2026-12-04 (v0.1.4 release prep)
 
 1. Automated checks:
-   - `pnpm test`: Vitest suite covering barcode, exporter-backup (including streaming folder/ZIP pipelines, empty section & future version rejection), printer, updater (including check/download/cancel/watchdog/relaunch mocks), and CI minisign verification script.
+   - `pnpm test`: Vitest suite covering barcode, exporter-backup, printer, updater, CI minisign verification script, and Vue SFC component DOM mount tests (`tests/components.test.ts` via `@vue/test-utils` + `happy-dom` covering `PrintModal` Teleport/Ctrl+P gate/afterprint cleanup and `UpdateModal` indeterminate progress/stop-waiting lock).
    - `pnpm build` (`vue-tsc --noEmit && vite build`, including `tests/**/*.ts`): type check & production bundle.
    - `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo check`, and `pnpm tauri build --no-bundle`: Rust & Tauri desktop smoke build.
 
 2. Pending manual desktop verification (requires interactive Tauri window / printer / published GitHub Release):
    - Tauri FS plugin scope verification: confirm writing to an unselected path without dialog authorization is rejected.
-   - Desktop physical/PDF printing output verification (PrintModal Teleport + dynamic @page style + Ctrl+P gate + critical scannability confirmation).
+   - Desktop physical/PDF printing output verification (PrintModal physical paper output / PDF).
    - Folder batch export incremental write & partial failure UI flow.
-   - GitHub Releases updater end-to-end check, download, Ed25519 signature verification (old pubkey continuity with v0.1.2), cancel, and relaunch flow.
+   - GitHub Releases updater end-to-end check, download, Ed25519 signature verification (old pubkey C3F04C0C05872A2D continuity with v0.1.2), and relaunch flow.
    - External browser fallback link behavior in UpdateModal (primary path is copying URL to clipboard).
