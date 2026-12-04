@@ -2,10 +2,14 @@
  * 条码导出与格式转换工具库
  */
 
-export type ExportFormat = "svg" | "png" | "jpeg" | "webp" | "both"; // both = svg + png
+export type SingleExportFormat = "svg" | "png" | "jpeg" | "webp";
+export type ExportFormat = SingleExportFormat | "both"; // both = svg + png
 export type ImageScale = 1 | 2 | 4;
 export type NamingPattern = "index-name-code" | "name-code" | "code" | "name";
 export type ExportTarget = "zip" | "folder";
+
+export const CSV_MANIFEST_FILENAME = "商品条形码清单.csv";
+export const JSON_MANIFEST_FILENAME = "清单数据.json";
 
 export interface BarcodeExportItem {
   id: string;
@@ -14,6 +18,12 @@ export interface BarcodeExportItem {
   format: string;
   svg: string;
   createdAt: string;
+  svgWidthPx?: number;
+  svgHeightPx?: number;
+  barWidthPx?: number;
+  lineColor?: string;
+  backgroundColor?: string;
+  showText?: boolean;
 }
 
 export interface ExportFileResult {
@@ -22,6 +32,14 @@ export interface ExportFileResult {
   bytes: Uint8Array;
   blob: Blob;
   mimeType: string;
+}
+
+export interface ManifestEntry {
+  index: number;
+  name: string;
+  value: string;
+  format: string;
+  fileName: string;
 }
 
 export interface BatchExportOptions {
@@ -34,12 +52,44 @@ export interface BatchExportOptions {
   onProgress?: (current: number, total: number, message: string) => void;
 }
 
+export interface BatchBuildResult {
+  files: ExportFileResult[];
+  manifestEntries: ManifestEntry[];
+  renamedCount: number;
+}
+
+const WINDOWS_RESERVED_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
+
 /**
- * 净化文件名，去除跨平台非法字符
+ * 净化文件名，去除跨平台非法字符、控制字符、尾随点号及 Windows 保留设备名
  */
 export function sanitizeFileName(name: string, fallback: string = "barcode"): string {
-  const clean = (name || fallback).trim().replace(/[\\/:*?"<>|]/g, "-").replace(/\s+/g, "_").replace(/-+/g, "-").replace(/_+/g, "_");
-  return clean.slice(0, 80) || fallback;
+  const withoutControls = (name || "")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim();
+
+  let clean = withoutControls
+    .replace(/[\\/:*?"<>|]/g, "-")
+    .replace(/\s+/g, "_")
+    .replace(/-+/g, "-")
+    .replace(/_+/g, "_")
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+
+  if (clean === "." || clean === "..") {
+    clean = "";
+  }
+
+  clean = clean.slice(0, 80).replace(/[.\s]+$/g, "");
+
+  if (!clean) {
+    return fallback;
+  }
+
+  if (WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    return `_${clean}`.slice(0, 80);
+  }
+
+  return clean;
 }
 
 /**
@@ -65,6 +115,54 @@ export function formatFileNameBody(item: { name: string; value: string }, index:
 }
 
 /**
+ * 为批量导出分配大小写不敏感的唯一文件名主体，防止重名静默覆盖
+ */
+export function resolveUniqueBaseName(
+  desiredBody: string,
+  extensions: string[],
+  usedKeys: Set<string>,
+  folders?: Array<string | undefined>
+): { baseName: string; renamed: boolean } {
+  const folderList = folders && folders.length > 0 ? folders : [undefined];
+
+  const hasCollision = (candidateBase: string): boolean => {
+    for (let i = 0; i < extensions.length; i++) {
+      const ext = extensions[i];
+      const folder = folderList[i] ?? folderList[0];
+      const key = `${folder ? `${folder}/` : ""}${candidateBase}.${ext}`.toLowerCase();
+      if (usedKeys.has(key)) return true;
+    }
+    return false;
+  };
+
+  const register = (chosenBase: string): void => {
+    for (let i = 0; i < extensions.length; i++) {
+      const ext = extensions[i];
+      const folder = folderList[i] ?? folderList[0];
+      const key = `${folder ? `${folder}/` : ""}${chosenBase}.${ext}`.toLowerCase();
+      usedKeys.add(key);
+    }
+  };
+
+  if (!hasCollision(desiredBody)) {
+    register(desiredBody);
+    return { baseName: desiredBody, renamed: false };
+  }
+
+  let counter = 2;
+  while (true) {
+    const suffix = `_${counter}`;
+    const trimmedBody = desiredBody.slice(0, Math.max(1, 80 - suffix.length));
+    const candidate = `${trimmedBody}${suffix}`;
+    if (!hasCollision(candidate)) {
+      register(candidate);
+      return { baseName: candidate, renamed: true };
+    }
+    counter += 1;
+  }
+}
+
+/**
  * 将 SVG 解析并绘制到 HTML5 Canvas
  */
 export async function renderSvgToCanvas(
@@ -81,14 +179,13 @@ export async function renderSvgToCanvas(
         return reject(new Error("无效的 SVG 内容"));
       }
 
-      // 获取 SVG 的自然尺寸
       let width = parseFloat(svgEl.getAttribute("width") || "0");
       let height = parseFloat(svgEl.getAttribute("height") || "0");
 
       if (!width || !height) {
         const viewBox = svgEl.getAttribute("viewBox");
         if (viewBox) {
-          const parts = viewBox.split(/\s+/).map(Number);
+          const parts = viewBox.split(/[\s,]+/).map(Number);
           if (parts.length === 4) {
             width = parts[2];
             height = parts[3];
@@ -121,7 +218,6 @@ export async function renderSvgToCanvas(
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = "high";
 
-        // 背景填充
         if (backgroundColor && backgroundColor !== "transparent") {
           ctx.fillStyle = backgroundColor;
           ctx.fillRect(0, 0, targetWidth, targetHeight);
@@ -156,15 +252,20 @@ export async function canvasToBytes(
   return new Promise((resolve, reject) => {
     canvas.toBlob(
       async (blob) => {
-        if (!blob) {
-          return reject(new Error(`无法生成 ${format.toUpperCase()} 图像数据`));
+        try {
+          if (!blob) {
+            reject(new Error(`无法生成 ${format.toUpperCase()} 图像数据`));
+            return;
+          }
+          const arrayBuffer = await blob.arrayBuffer();
+          resolve({
+            bytes: new Uint8Array(arrayBuffer),
+            blob,
+            mimeType,
+          });
+        } catch (err) {
+          reject(err);
         }
-        const arrayBuffer = await blob.arrayBuffer();
-        resolve({
-          bytes: new Uint8Array(arrayBuffer),
-          blob,
-          mimeType,
-        });
       },
       mimeType,
       quality
@@ -177,7 +278,7 @@ export async function canvasToBytes(
  */
 export async function convertBarcode(
   item: BarcodeExportItem,
-  format: "svg" | "png" | "jpeg" | "webp",
+  format: SingleExportFormat,
   scale: ImageScale = 2,
   backgroundColor: string = "#ffffff"
 ): Promise<{ bytes: Uint8Array; blob: Blob; mimeType: string; extension: string }> {
@@ -193,7 +294,6 @@ export async function convertBarcode(
     };
   }
 
-  // 需要纯白底防止透明背景在某些查看器中变黑 (尤其对于 JPEG)
   const bg = format === "jpeg" ? (backgroundColor || "#ffffff") : backgroundColor;
   const canvas = await renderSvgToCanvas(item.svg, scale, bg);
   const result = await canvasToBytes(canvas, format);
@@ -208,22 +308,29 @@ export async function convertBarcode(
 }
 
 /**
- * 生成带 UTF-8 BOM 的 CSV 清单，确保在 Excel / WPS 中打开不乱码且条码不被识别为科学计数法
+ * 对 CSV 单元格进行转义与公式注入防护
  */
-export function generateCsvManifest(
-  entries: Array<{ index: number; name: string; value: string; format: string; fileName: string }>
-): Uint8Array {
+export function escapeCsvCell(raw: string, alwaysPrefixTab: boolean = false): string {
+  const normalized = (raw ?? "").replace(/\r?\n/g, " ");
+  const safePrefix = alwaysPrefixTab || /^[=+\-@\t\r]/.test(normalized) ? `\t${normalized}` : normalized;
+  return `"${safePrefix.replace(/"/g, '""')}"`;
+}
+
+/**
+ * 生成带 UTF-8 BOM 的 CSV 清单，确保在 Excel / WPS 中打开不乱码并防止公式注入与科学计数法
+ */
+export function generateCsvManifest(entries: ManifestEntry[]): Uint8Array {
   const header = ["序号", "商品名称", "条形码内容", "条形码制式", "输出文件名称"];
   const rows = entries.map((entry) => [
-    entry.index,
-    `"${entry.name.replace(/"/g, '""')}"`,
-    `"\t${entry.value.replace(/"/g, '""')}"`, // 前置制表符，强制 Excel 作为纯文本处理，防止科学计数法与丢失前导0
-    `"${entry.format}"`,
-    `"${entry.fileName.replace(/"/g, '""')}"`,
+    String(entry.index),
+    escapeCsvCell(entry.name),
+    escapeCsvCell(entry.value, true),
+    escapeCsvCell(entry.format),
+    escapeCsvCell(entry.fileName),
   ]);
 
   const csvContent = [header.join(","), ...rows.map((r) => r.join(","))].join("\r\n");
-  const bom = new Uint8Array([0xef, 0xbb, 0xbf]); // UTF-8 BOM
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
   const encoded = new TextEncoder().encode(csvContent);
   const result = new Uint8Array(bom.length + encoded.length);
   result.set(bom, 0);
@@ -234,9 +341,7 @@ export function generateCsvManifest(
 /**
  * 生成结构化 JSON 清单
  */
-export function generateJsonManifest(
-  entries: Array<{ index: number; name: string; value: string; format: string; fileName: string }>
-): Uint8Array {
+export function generateJsonManifest(entries: ManifestEntry[]): Uint8Array {
   const data = {
     generator: "条码工坊 (Goods Barcode Studio)",
     exportedAt: new Date().toISOString(),
@@ -247,9 +352,89 @@ export function generateJsonManifest(
 }
 
 /**
- * 浏览器端触发文件下载
+ * 批量编排转换导出文件与清单（含重名防覆盖与分批让出主线程）
  */
-export function triggerBrowserDownload(blob: Blob, fileName: string) {
+export async function buildBatchExportFiles(
+  items: BarcodeExportItem[],
+  options: BatchExportOptions
+): Promise<BatchBuildResult> {
+  const isBoth = options.format === "both";
+  const formatsToExport: SingleExportFormat[] = isBoth ? ["svg", "png"] : [options.format as SingleExportFormat];
+  const extensions = formatsToExport.map((fmt) => (fmt === "jpeg" ? "jpg" : fmt));
+  const folders = isBoth ? ["svg", "png"] : [undefined];
+
+  const usedKeys = new Set<string>();
+  const files: ExportFileResult[] = [];
+  const manifestEntries: ManifestEntry[] = [];
+  let renamedCount = 0;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    options.onProgress?.(i + 1, items.length, `正在处理 (${i + 1}/${items.length})：${item.name}...`);
+
+    const desiredBody = formatFileNameBody(item, i, options.namingPattern);
+    const { baseName, renamed } = resolveUniqueBaseName(desiredBody, extensions, usedKeys, folders);
+    if (renamed) renamedCount += 1;
+
+    for (let fIdx = 0; fIdx < formatsToExport.length; fIdx++) {
+      const fmt = formatsToExport[fIdx];
+      const converted = await convertBarcode(item, fmt, options.scale, options.backgroundColor);
+      const fileName = `${baseName}.${converted.extension}`;
+      const folder = folders[fIdx];
+
+      files.push({
+        fileName,
+        folder,
+        bytes: converted.bytes,
+        blob: converted.blob,
+        mimeType: converted.mimeType,
+      });
+
+      if (fIdx === 0) {
+        manifestEntries.push({
+          index: i + 1,
+          name: item.name,
+          value: item.value,
+          format: item.format,
+          fileName: isBoth ? `svg/${fileName}` : fileName,
+        });
+      }
+    }
+
+    if (i > 0 && i % 15 === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  if (options.includeCsv) {
+    options.onProgress?.(items.length, items.length, "正在生成 Excel 清单文件 (CSV)...");
+    const csvBytes = generateCsvManifest(manifestEntries);
+    files.push({
+      fileName: CSV_MANIFEST_FILENAME,
+      bytes: csvBytes,
+      blob: new Blob([csvBytes], { type: "text/csv;charset=utf-8" }),
+      mimeType: "text/csv",
+    });
+  }
+
+  if (options.includeJson) {
+    options.onProgress?.(items.length, items.length, "正在生成 JSON 数据文件...");
+    const jsonBytes = generateJsonManifest(manifestEntries);
+    files.push({
+      fileName: JSON_MANIFEST_FILENAME,
+      bytes: jsonBytes,
+      blob: new Blob([jsonBytes], { type: "application/json;charset=utf-8" }),
+      mimeType: "application/json",
+    });
+  }
+
+  return { files, manifestEntries, renamedCount };
+}
+
+/**
+ * 浏览器端触发文件下载（延迟释放 ObjectURL 避免大文件下载中断）
+ */
+export function triggerBrowserDownload(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -257,7 +442,7 @@ export function triggerBrowserDownload(blob: Blob, fileName: string) {
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 /**

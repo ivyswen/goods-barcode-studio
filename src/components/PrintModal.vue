@@ -1,12 +1,23 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick } from "vue";
+import { ref, reactive, computed, watch, nextTick, onBeforeUnmount } from "vue";
 import type { BarcodeExportItem } from "../utils/exporter";
+import { renderBarcodeSvg, type ResolvedBarcodeFormat } from "../utils/barcode";
+import {
+  PRINT_CONFIG_STORAGE_KEY,
+  DEFAULT_PRINT_CONFIG,
+  sanitizePrintSettings,
+} from "../utils/backup";
 import {
   type PrintOptions,
   type PrintItemConfig,
+  type SheetType,
   LABEL_PRESETS,
+  PAPER_DIMENSIONS,
+  MAX_PRINT_LABELS,
   flattenPrintItems,
   paginatePrintItems,
+  validateSheetLayout,
+  checkLabelScannability,
   generatePrintStyle,
 } from "../utils/printer";
 
@@ -14,70 +25,46 @@ const props = defineProps<{
   isOpen: boolean;
   items: BarcodeExportItem[];
   selectedIds: Set<string>;
+  initialScope: "all" | "selected";
+  settingsRevision: number;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
-const PRINT_CONFIG_STORAGE_KEY = "goods_barcode_print_settings_v1";
-
-const DEFAULT_PRINT_CONFIG: PrintOptions = {
-  presetId: "roll-50x30",
-  category: "roll",
-  widthMm: 50,
-  heightMm: 30,
-  cols: 1,
-  rows: 1,
-  gapMm: 0,
-  paddingMm: 2,
-  pageMarginTopMm: 0,
-  pageMarginLeftMm: 0,
-  showName: true,
-  showCodeText: true,
-  showPrice: false,
-  showCustomNote: false,
-  customNoteText: "合格证",
-  textAlign: "center",
-  barcodeHeightRatio: 50,
-  borderStyle: "none",
-};
-
-const printScope = ref<"all" | "selected">(props.selectedIds.size > 0 ? "selected" : "all");
-const selectedPresetId = ref<string>("roll-50x30");
+const printScope = ref<"all" | "selected">("all");
+const selectedPresetId = ref<string>(DEFAULT_PRINT_CONFIG.presetId);
 const batchQty = ref<number>(1);
 const previewPage = ref<number>(1);
-const previewZoom = ref<number>(1); // 缩放倍率
+const previewZoom = ref<number>(1);
 const saveFeedbackText = ref<string>("");
+const isSyncingFromStorage = ref<boolean>(false);
 
-// 打印与排版选项
 const config = reactive<PrintOptions>({ ...DEFAULT_PRINT_CONFIG });
-
-// 每个商品的独立份数与附加参数
 const itemEntries = ref<PrintItemConfig[]>([]);
 
-// 从 localStorage 读取已保存的设置
-function loadSavedConfig() {
+function loadSavedConfig(): void {
+  isSyncingFromStorage.value = true;
   try {
     const raw = localStorage.getItem(PRINT_CONFIG_STORAGE_KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (parsed.config && typeof parsed.config === "object") {
-      Object.assign(config, parsed.config);
-    }
-    if (parsed.selectedPresetId) {
-      selectedPresetId.value = parsed.selectedPresetId;
-    }
-    if (typeof parsed.batchQty === "number") {
-      batchQty.value = parsed.batchQty;
-    }
+    const parsed: unknown = JSON.parse(raw);
+    const sanitized = sanitizePrintSettings(parsed);
+    Object.assign(config, sanitized.config);
+    selectedPresetId.value = sanitized.selectedPresetId;
+    batchQty.value = sanitized.batchQty;
   } catch (err) {
     console.error("加载打印持久化参数失败:", err);
+  } finally {
+    nextTick(() => {
+      isSyncingFromStorage.value = false;
+    });
   }
 }
 
-// 自动写入 localStorage 保存
-function saveConfigToStorage() {
+function saveConfigToStorage(): void {
+  if (isSyncingFromStorage.value) return;
   try {
     const payload = {
       config: { ...config },
@@ -90,8 +77,7 @@ function saveConfigToStorage() {
   }
 }
 
-// 恢复默认设置
-function resetToDefault() {
+function resetToDefault(): void {
   Object.assign(config, DEFAULT_PRINT_CONFIG);
   selectedPresetId.value = DEFAULT_PRINT_CONFIG.presetId;
   batchQty.value = 1;
@@ -102,42 +88,24 @@ function resetToDefault() {
   }, 2000);
 }
 
-// 初始化加载配置
 loadSavedConfig();
 
-// 深度监听所有配置变动，自动同步到本地存储
-watch([config, selectedPresetId, batchQty], () => {
-  saveConfigToStorage();
-}, { deep: true });
-
-// 初始化商品清单
 watch(
-  () => props.isOpen,
-  (open) => {
-    if (open) {
-      const scopeItems =
-        props.selectedIds.size > 0 && printScope.value === "selected"
-          ? props.items.filter((it) => props.selectedIds.has(it.id))
-          : props.items;
-
-      itemEntries.value = scopeItems.map((item) => {
-        const existing = itemEntries.value.find((e) => e.item.id === item.id);
-        return {
-          item,
-          quantity: existing ? existing.quantity : 1,
-          price: existing?.price ?? "",
-          note: existing?.note ?? "",
-        };
-      });
-      previewPage.value = 1;
-    }
+  [config, selectedPresetId, batchQty],
+  () => {
+    saveConfigToStorage();
   },
-  { immediate: true }
+  { deep: true }
 );
 
-// 切换范围时重新过滤商品
-function handleScopeChange(scope: "all" | "selected") {
-  printScope.value = scope;
+watch(
+  () => props.settingsRevision,
+  () => {
+    loadSavedConfig();
+  }
+);
+
+function syncEntriesForScope(scope: "all" | "selected"): void {
   const scopeItems =
     scope === "selected" && props.selectedIds.size > 0
       ? props.items.filter((it) => props.selectedIds.has(it.id))
@@ -147,91 +115,224 @@ function handleScopeChange(scope: "all" | "selected") {
     const existing = itemEntries.value.find((e) => e.item.id === item.id);
     return {
       item,
-      quantity: existing ? existing.quantity : 1,
+      quantity: existing ? clampQuantity(existing.quantity) : 1,
       price: existing?.price ?? "",
-      note: existing?.note ?? "",
     };
   });
   previewPage.value = 1;
 }
 
-// 切换预设
-function applyPreset(presetId: string) {
+watch(
+  () => props.isOpen,
+  (open) => {
+    if (open) {
+      loadSavedConfig();
+      const targetScope: "all" | "selected" =
+        props.initialScope === "selected" && props.selectedIds.size > 0 ? "selected" : "all";
+      printScope.value = targetScope;
+      syncEntriesForScope(targetScope);
+    } else {
+      removeDynamicPrintStyle();
+    }
+  },
+  { immediate: true }
+);
+
+function clampQuantity(qty: number): number {
+  if (!Number.isFinite(qty)) return 0;
+  return Math.min(999, Math.max(0, Math.floor(qty)));
+}
+
+function handleScopeChange(scope: "all" | "selected"): void {
+  printScope.value = scope;
+  syncEntriesForScope(scope);
+}
+
+function applyPreset(presetId: string): void {
   selectedPresetId.value = presetId;
   const preset = LABEL_PRESETS.find((p) => p.id === presetId);
   if (!preset) return;
 
   config.presetId = preset.id;
   config.category = preset.category;
+  config.sheetType = preset.sheetType ?? "A4";
+  config.paperWidthMm = preset.paperWidthMm ?? PAPER_DIMENSIONS.A4.widthMm;
+  config.paperHeightMm = preset.paperHeightMm ?? PAPER_DIMENSIONS.A4.heightMm;
   config.widthMm = preset.widthMm;
   config.heightMm = preset.heightMm;
   config.cols = preset.cols ?? 1;
   config.rows = preset.rows ?? 1;
-  config.gapMm = preset.gapHorizontalMm ?? 0;
+  config.gapHorizontalMm = preset.gapHorizontalMm ?? 0;
+  config.gapVerticalMm = preset.gapVerticalMm ?? 0;
   config.paddingMm = preset.labelPaddingMm ?? 2;
   config.pageMarginTopMm = preset.pageMarginTopMm ?? 0;
   config.pageMarginLeftMm = preset.pageMarginLeftMm ?? 0;
   previewPage.value = 1;
 }
 
-// 批量设置份数
-function applyBatchQty() {
-  const qty = Math.max(1, Math.floor(batchQty.value || 1));
-  itemEntries.value.forEach((e) => (e.quantity = qty));
+function handleSheetTypeChange(sheetType: SheetType): void {
+  config.sheetType = sheetType;
+  if (sheetType === "A4") {
+    config.paperWidthMm = PAPER_DIMENSIONS.A4.widthMm;
+    config.paperHeightMm = PAPER_DIMENSIONS.A4.heightMm;
+  } else if (sheetType === "A5") {
+    config.paperWidthMm = PAPER_DIMENSIONS.A5.widthMm;
+    config.paperHeightMm = PAPER_DIMENSIONS.A5.heightMm;
+  }
+  previewPage.value = 1;
 }
 
-// 展开后扁平化的所有打印标签
+function applyBatchQty(): void {
+  const qty = Math.min(999, Math.max(1, Math.floor(batchQty.value || 1)));
+  batchQty.value = qty;
+  itemEntries.value.forEach((e) => {
+    e.quantity = qty;
+  });
+}
+
+// 动态按 showCodeText 重新生成打印 SVG，避免冻结快照导致开关无效
+interface RenderedLabelSvg {
+  svg: string;
+  svgWidthPx: number;
+  svgHeightPx: number;
+  barWidthPx: number;
+}
+
+const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => {
+  const map = new Map<string, RenderedLabelSvg>();
+  for (const entry of itemEntries.value) {
+    const item = entry.item;
+    if (map.has(item.id)) continue;
+
+    const barWidth = item.barWidthPx ?? 2;
+    try {
+      const built = renderBarcodeSvg(
+        item.value,
+        item.format as ResolvedBarcodeFormat,
+        {
+          barWidth,
+          barHeight: 88,
+          lineColor: item.lineColor ?? "#111827",
+          backgroundColor: item.backgroundColor ?? "#ffffff",
+          showText: config.showCodeText,
+        }
+      );
+      map.set(item.id, {
+        svg: built.svg,
+        svgWidthPx: built.svgWidthPx,
+        svgHeightPx: built.svgHeightPx,
+        barWidthPx: barWidth,
+      });
+    } catch {
+      map.set(item.id, {
+        svg: item.svg,
+        svgWidthPx: item.svgWidthPx ?? 240,
+        svgHeightPx: item.svgHeightPx ?? 100,
+        barWidthPx: barWidth,
+      });
+    }
+  }
+  return map;
+});
+
+function getLabelSvg(item: BarcodeExportItem): string {
+  return renderedSvgMap.value.get(item.id)?.svg ?? item.svg;
+}
+
+const layoutValidation = computed(() => validateSheetLayout(config));
+
+const scannabilityIssues = computed(() => {
+  const checkTargets = itemEntries.value
+    .filter((entry) => entry.quantity > 0)
+    .map((entry) => {
+      const rendered = renderedSvgMap.value.get(entry.item.id);
+      return {
+        id: entry.item.id,
+        name: entry.item.name,
+        value: entry.item.value,
+        svgWidthPx: rendered?.svgWidthPx ?? entry.item.svgWidthPx ?? 240,
+        svgHeightPx: rendered?.svgHeightPx ?? entry.item.svgHeightPx ?? 100,
+        barWidthPx: rendered?.barWidthPx ?? entry.item.barWidthPx ?? 2,
+      };
+    });
+  return checkLabelScannability(checkTargets, config);
+});
+
+const totalLabelsCount = computed<number>(() => {
+  return itemEntries.value.reduce((acc, entry) => acc + clampQuantity(entry.quantity), 0);
+});
+
+const isOverPrintLimit = computed<boolean>(() => totalLabelsCount.value > MAX_PRINT_LABELS);
+
 const flattenedLabels = computed(() => {
+  if (isOverPrintLimit.value) return [];
   return flattenPrintItems(itemEntries.value);
 });
 
-// 每页容纳标签数
-const itemsPerPage = computed(() => {
+const safeCols = computed<number>(() => Math.max(1, Math.floor(config.cols || 1)));
+const safeRows = computed<number>(() => Math.max(1, Math.floor(config.rows || 1)));
+
+const itemsPerPage = computed<number>(() => {
   if (config.category === "roll") return 1;
-  return Math.max(1, config.cols * config.rows);
+  return Math.max(1, safeCols.value * safeRows.value);
 });
 
-// 分页列表
 const pages = computed(() => {
   return paginatePrintItems(flattenedLabels.value, itemsPerPage.value);
 });
 
-const totalPages = computed(() => Math.max(1, pages.value.length));
-const totalLabelsCount = computed(() => flattenedLabels.value.length);
+const totalPages = computed<number>(() => {
+  if (totalLabelsCount.value === 0) return 1;
+  return Math.max(1, Math.ceil(totalLabelsCount.value / itemsPerPage.value));
+});
 
 const currentPageItems = computed(() => {
   const pageIndex = Math.min(Math.max(0, previewPage.value - 1), pages.value.length - 1);
   return pages.value[pageIndex] || [];
 });
 
-function prevPage() {
+watch(totalPages, (maxPage) => {
+  if (previewPage.value > maxPage) {
+    previewPage.value = maxPage;
+  }
+});
+
+function prevPage(): void {
   if (previewPage.value > 1) previewPage.value -= 1;
 }
 
-function nextPage() {
+function nextPage(): void {
   if (previewPage.value < totalPages.value) previewPage.value += 1;
 }
 
-// 调起系统原生打印
-async function handlePrint() {
-  if (flattenedLabels.value.length === 0) return;
+const PRINT_STYLE_ID = "dynamic-barcode-print-style";
 
-  // 1. 注入动态打印样式
+function removeDynamicPrintStyle(): void {
+  const existing = document.getElementById(PRINT_STYLE_ID);
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+  window.removeEventListener("afterprint", removeDynamicPrintStyle);
+}
+
+onBeforeUnmount(() => {
+  removeDynamicPrintStyle();
+});
+
+async function handlePrint(): Promise<void> {
+  if (totalLabelsCount.value === 0 || !layoutValidation.value.valid || isOverPrintLimit.value) return;
+
+  removeDynamicPrintStyle();
+
   const styleEl = document.createElement("style");
-  styleEl.id = "dynamic-barcode-print-style";
-  styleEl.innerHTML = generatePrintStyle(config);
+  styleEl.id = PRINT_STYLE_ID;
+  styleEl.textContent = generatePrintStyle(config);
   document.head.appendChild(styleEl);
 
+  window.addEventListener("afterprint", removeDynamicPrintStyle, { once: true });
+
   await nextTick();
-
-  // 2. 调用系统打印
   window.print();
-
-  // 3. 打印后移除动态样式
-  setTimeout(() => {
-    const existing = document.getElementById("dynamic-barcode-print-style");
-    if (existing) document.head.removeChild(existing);
-  }, 1000);
 }
 </script>
 
@@ -303,7 +404,7 @@ async function handlePrint() {
                   {{ p.name }}
                 </option>
               </optgroup>
-              <optgroup label="A4 / 平张拼版纸 (多行多列网格)">
+              <optgroup label="A4 / A5 平张拼版纸 (多行多列网格)">
                 <option
                   v-for="p in LABEL_PRESETS.filter((x) => x.category === 'sheet')"
                   :key="p.id"
@@ -316,38 +417,105 @@ async function handlePrint() {
                 <option value="custom">自定义规格 (mm)...</option>
               </optgroup>
             </select>
+
+            <div v-if="selectedPresetId === 'custom'" class="pill-segmented" style="margin-top: 8px;">
+              <button type="button" :class="{ active: config.category === 'roll' }" @click="config.category = 'roll'">
+                卷筒单标
+              </button>
+              <button type="button" :class="{ active: config.category === 'sheet' }" @click="config.category = 'sheet'">
+                平张拼版
+              </button>
+            </div>
           </div>
 
           <!-- 自定义尺寸调节 -->
           <div class="config-group" v-if="selectedPresetId === 'custom' || config.category === 'sheet'">
+            <div v-if="config.category === 'sheet'" style="margin-bottom: 10px;">
+              <label class="group-title">底纸尺寸</label>
+              <select
+                class="preset-select"
+                :value="config.sheetType"
+                @change="handleSheetTypeChange(($event.target as HTMLSelectElement).value as SheetType)"
+              >
+                <option value="A4">A4 (210 × 297 mm)</option>
+                <option value="A5">A5 (148 × 210 mm)</option>
+                <option value="custom">自定义底纸 (mm)</option>
+              </select>
+            </div>
+
             <div class="dimension-grid">
+              <template v-if="config.category === 'sheet' && config.sheetType === 'custom'">
+                <label class="dim-field">
+                  <span>纸宽(mm)</span>
+                  <input v-model.number="config.paperWidthMm" type="number" min="50" max="600" step="1" />
+                </label>
+                <label class="dim-field">
+                  <span>纸高(mm)</span>
+                  <input v-model.number="config.paperHeightMm" type="number" min="50" max="600" step="1" />
+                </label>
+              </template>
               <label class="dim-field">
                 <span>标签宽(mm)</span>
-                <input v-model.number="config.widthMm" type="number" min="10" max="300" step="1" />
+                <input v-model.number="config.widthMm" type="number" min="10" max="300" step="0.5" />
               </label>
               <label class="dim-field">
                 <span>标签高(mm)</span>
-                <input v-model.number="config.heightMm" type="number" min="10" max="300" step="1" />
+                <input v-model.number="config.heightMm" type="number" min="10" max="300" step="0.5" />
               </label>
               <template v-if="config.category === 'sheet'">
                 <label class="dim-field">
                   <span>拼版列数</span>
-                  <input v-model.number="config.cols" type="number" min="1" max="10" />
+                  <input v-model.number="config.cols" type="number" min="1" max="20" step="1" />
                 </label>
                 <label class="dim-field">
                   <span>拼版行数</span>
-                  <input v-model.number="config.rows" type="number" min="1" max="20" />
+                  <input v-model.number="config.rows" type="number" min="1" max="30" step="1" />
                 </label>
                 <label class="dim-field">
-                  <span>间隙(mm)</span>
-                  <input v-model.number="config.gapMm" type="number" min="0" max="20" step="0.5" />
+                  <span>水平间隙(mm)</span>
+                  <input v-model.number="config.gapHorizontalMm" type="number" min="0" max="30" step="0.5" />
+                </label>
+                <label class="dim-field">
+                  <span>垂直间隙(mm)</span>
+                  <input v-model.number="config.gapVerticalMm" type="number" min="0" max="30" step="0.5" />
                 </label>
                 <label class="dim-field">
                   <span>上边距(mm)</span>
                   <input v-model.number="config.pageMarginTopMm" type="number" min="0" max="50" step="0.5" />
                 </label>
+                <label class="dim-field">
+                  <span>左边距(mm)</span>
+                  <input v-model.number="config.pageMarginLeftMm" type="number" min="0" max="50" step="0.5" />
+                </label>
               </template>
             </div>
+          </div>
+
+          <!-- 排版与可扫性校验提示 -->
+          <div v-if="!layoutValidation.valid" class="print-alert print-alert-error">
+            <strong>排版超出纸张边界</strong>
+            <ul>
+              <li v-for="(err, idx) in layoutValidation.errors" :key="idx">{{ err }}</li>
+            </ul>
+          </div>
+          <div v-else-if="layoutValidation.warnings.length" class="print-alert print-alert-warn">
+            <p v-for="(warn, idx) in layoutValidation.warnings" :key="idx">{{ warn }}</p>
+          </div>
+
+          <div v-if="scannabilityIssues.length" class="print-alert print-alert-warn">
+            <strong>条码缩印可扫性提示</strong>
+            <p>以下条码在当前标签尺寸下窄条宽度偏小，可能影响扫码枪识别：</p>
+            <ul>
+              <li v-for="issue in scannabilityIssues.slice(0, 4)" :key="issue.itemId">
+                {{ issue.itemName }}（X尺寸 ≈ {{ issue.xDimMm.toFixed(2) }}mm，{{ issue.severity === "critical" ? "过窄" : "偏紧凑" }}）
+              </li>
+              <li v-if="scannabilityIssues.length > 4">另有 {{ scannabilityIssues.length - 4 }} 项同理…</li>
+            </ul>
+          </div>
+
+          <div v-if="isOverPrintLimit" class="print-alert print-alert-error">
+            <strong>超出单次打印上限</strong>
+            <p>当前总标签数为 {{ totalLabelsCount }} 张，超过单次 {{ MAX_PRINT_LABELS }} 张保护上限。请减少份数或分批打印，以防 WebView 内存卡顿。</p>
           </div>
 
           <!-- 标签内容开关 -->
@@ -373,7 +541,7 @@ async function handlePrint() {
             </div>
 
             <div v-if="config.showCustomNote" class="custom-note-input">
-              <input v-model="config.customNoteText" type="text" placeholder="例如：合格证、限时特惠、特级" />
+              <input v-model="config.customNoteText" type="text" maxlength="100" placeholder="例如：合格证、限时特惠、特级" />
             </div>
           </div>
 
@@ -383,6 +551,13 @@ async function handlePrint() {
             <div class="slider-row">
               <span>条码高度占比 <b>{{ config.barcodeHeightRatio }}%</b></span>
               <input v-model.number="config.barcodeHeightRatio" type="range" min="25" max="75" step="5" />
+            </div>
+            <div class="slider-row">
+              <span>文本对齐方式</span>
+              <select v-model="config.textAlign" class="mini-select">
+                <option value="center">居中对齐</option>
+                <option value="left">左对齐</option>
+              </select>
             </div>
             <div class="slider-row">
               <span>边框虚线辅助</span>
@@ -432,12 +607,18 @@ async function handlePrint() {
                       <div class="qty-stepper">
                         <button
                           type="button"
-                          @click="entry.quantity = Math.max(0, entry.quantity - 1)"
+                          @click="entry.quantity = clampQuantity(entry.quantity - 1)"
                         >
                           -
                         </button>
-                        <input v-model.number="entry.quantity" type="number" min="0" max="999" />
-                        <button type="button" @click="entry.quantity += 1">+</button>
+                        <input
+                          :value="entry.quantity"
+                          type="number"
+                          min="0"
+                          max="999"
+                          @input="entry.quantity = clampQuantity(Number(($event.target as HTMLInputElement).value))"
+                        />
+                        <button type="button" @click="entry.quantity = clampQuantity(entry.quantity + 1)">+</button>
                       </div>
                     </td>
                   </tr>
@@ -507,14 +688,13 @@ async function handlePrint() {
               :style="{
                 transform: `scale(${previewZoom})`,
                 transformOrigin: 'top center',
-                width: config.category === 'roll' ? `${config.widthMm}mm` : '210mm',
-                minHeight: config.category === 'roll' ? `${config.heightMm}mm` : '297mm',
+                width: config.category === 'roll' ? `${config.widthMm}mm` : `${config.paperWidthMm}mm`,
+                minHeight: config.category === 'roll' ? `${config.heightMm}mm` : `${config.paperHeightMm}mm`,
                 paddingTop: config.category === 'sheet' ? `${config.pageMarginTopMm}mm` : '0',
                 paddingLeft: config.category === 'sheet' ? `${config.pageMarginLeftMm}mm` : '0',
                 paddingRight: config.category === 'sheet' ? `${config.pageMarginLeftMm}mm` : '0',
               }"
             >
-              <!-- 纸张内标签网格 -->
               <div
                 class="virtual-grid"
                 :style="{
@@ -522,36 +702,34 @@ async function handlePrint() {
                   gridTemplateColumns:
                     config.category === 'roll'
                       ? '1fr'
-                      : `repeat(${config.cols}, ${config.widthMm}mm)`,
+                      : `repeat(${safeCols}, ${config.widthMm}mm)`,
                   gridAutoRows: `${config.heightMm}mm`,
-                  gap: `${config.gapMm}mm`,
+                  columnGap: `${config.gapHorizontalMm}mm`,
+                  rowGap: `${config.gapVerticalMm}mm`,
                 }"
               >
                 <div
                   v-for="(label, idx) in currentPageItems"
                   :key="idx"
                   class="virtual-label"
-                  :class="[`border-${config.borderStyle}`]"
+                  :class="[`border-${config.borderStyle}`, `align-${config.textAlign}`]"
                   :style="{
                     width: `${config.widthMm}mm`,
                     height: `${config.heightMm}mm`,
                     padding: `${config.paddingMm}mm`,
                   }"
                 >
-                  <!-- 顶部：商品名与副标题 -->
                   <div class="label-header" v-if="config.showName || config.showCustomNote">
                     <span v-if="config.showCustomNote" class="label-badge">{{ config.customNoteText }}</span>
                     <strong v-if="config.showName" class="label-name">{{ label.item.name }}</strong>
                   </div>
 
-                  <!-- 中部：条码图形 -->
                   <div
                     class="label-barcode-box"
                     :style="{ height: `${config.barcodeHeightRatio}%` }"
-                    v-html="label.item.svg"
+                    v-html="getLabelSvg(label.item)"
                   ></div>
 
-                  <!-- 底部：价格与备注 -->
                   <div class="label-footer" v-if="config.showPrice && label.price">
                     <span class="label-price">{{ label.price.startsWith('¥') ? label.price : `¥${label.price}` }}</span>
                   </div>
@@ -567,16 +745,18 @@ async function handlePrint() {
         <button class="button button-secondary" @click="emit('close')">关闭</button>
         <button
           class="button button-primary"
-          :disabled="totalLabelsCount === 0"
+          :disabled="totalLabelsCount === 0 || !layoutValidation.valid || isOverPrintLimit"
           @click="handlePrint"
         >
           <span>🖨️</span> 立即调用系统打印 ({{ totalLabelsCount }} 张标签 / {{ totalPages }} 页) →
         </button>
       </footer>
     </div>
+  </div>
 
-    <!-- 隐藏式真实打印 DOM 树 (仅供 @media print 捕获并直接输出) -->
-    <div id="print-portal" class="print-portal-dom">
+  <!-- 通过 Teleport 挂载到 body，避免处于 @media print 隐藏的 overlay 内部导致打印空白 -->
+  <Teleport to="body">
+    <div v-if="isOpen && layoutValidation.valid && !isOverPrintLimit" id="print-portal" class="print-portal-dom">
       <div
         v-for="(page, pIdx) in pages"
         :key="pIdx"
@@ -586,7 +766,7 @@ async function handlePrint() {
           v-for="(label, lIdx) in page"
           :key="lIdx"
           class="print-label-cell"
-          :class="[`border-${config.borderStyle}`]"
+          :class="[`border-${config.borderStyle}`, `align-${config.textAlign}`]"
           :style="{
             width: `${config.widthMm}mm`,
             height: `${config.heightMm}mm`,
@@ -601,7 +781,7 @@ async function handlePrint() {
           <div
             class="label-barcode-box"
             :style="{ height: `${config.barcodeHeightRatio}%` }"
-            v-html="label.item.svg"
+            v-html="getLabelSvg(label.item)"
           ></div>
 
           <div class="label-footer" v-if="config.showPrice && label.price">
@@ -610,5 +790,5 @@ async function handlePrint() {
         </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>

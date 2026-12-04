@@ -1,8 +1,8 @@
 [package]
 name = "goods-barcode-studio"
 version = "0.1.1"
-description = "A Tauri App"
-authors = ["you"]
+description = "本地优先的商品条形码生成、导出与标签打印桌面应用"
+authors = ["ivyswen"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -19,9 +19,5 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
-

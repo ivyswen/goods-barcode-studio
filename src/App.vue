@@ -1,86 +1,108 @@
 <script setup lang="ts">
-import { computed, ref, reactive, watch, onMounted, nextTick } from "vue";
-import JsBarcode from "jsbarcode";
-import JSZip from "jszip";
+import { computed, ref, reactive, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { save, open } from "@tauri-apps/plugin-dialog";
-import { writeFile, readTextFile } from "@tauri-apps/plugin-fs";
+import { writeFile, readTextFile, mkdir } from "@tauri-apps/plugin-fs";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import "./styles.css";
 import PrintModal from "./components/PrintModal.vue";
+import { IS_TAURI } from "./utils/PlatformConstants";
 import {
-  type BarcodeExportItem,
+  type BarcodeFormat,
+  type TwelveDigitMode,
+  type BarcodeRenderParams,
+  type BarcodeItem,
+  type ParsedRow,
+  detectAutoFormat,
+  renderBarcodeSvg,
+  parseBatchText,
+} from "./utils/barcode";
+import {
+  UI_STORAGE_KEY,
+  PRINT_CONFIG_STORAGE_KEY,
+  APP_ID,
+  APP_VERSION,
+  DEFAULT_UI_SETTINGS,
+  sanitizeUiSettings,
+  parseAndValidateBackup,
+} from "./utils/backup";
+import {
   type ExportFormat,
+  type SingleExportFormat,
   type ImageScale,
   type NamingPattern,
   type ExportTarget,
   formatFileNameBody,
   convertBarcode,
-  generateCsvManifest,
-  generateJsonManifest,
+  buildBatchExportFiles,
   triggerBrowserDownload,
   copyImageToClipboard,
   copyTextToClipboard,
 } from "./utils/exporter";
 
-type BarcodeFormat = "auto" | "CODE128" | "EAN13" | "EAN8" | "UPC";
-type ResolvedBarcodeFormat = Exclude<BarcodeFormat, "auto">;
-
-interface BarcodeItem extends BarcodeExportItem {
-  format: ResolvedBarcodeFormat;
-}
-
-interface ParsedRow {
-  name: string;
-  value: string;
-  line: number;
-}
-
 const formatOptions: Array<{ value: BarcodeFormat; label: string; note: string }> = [
-  { value: "auto", label: "智能识别", note: "数字长度自动匹配 EAN / UPC，其余使用 Code 128" },
+  { value: "auto", label: "智能识别", note: "13位→EAN-13，11位→UPC-A，7-8位→EAN-8，12位按策略消歧，其余 Code 128" },
   { value: "CODE128", label: "Code 128", note: "适用于 SKU、订单号与字母数字混合编码" },
   { value: "EAN13", label: "EAN-13", note: "13 位商品条码，含或自动计算校验位" },
   { value: "EAN8", label: "EAN-8", note: "8 位紧凑商品条码，含或自动计算校验位" },
   { value: "UPC", label: "UPC-A", note: "12 位北美零售商品条码，含或自动计算校验位" },
 ];
 
-const isTauri = "__TAURI_INTERNALS__" in window;
-
 // 表单设置
-const productName = ref("经典咖啡豆 250g");
-const barcodeValue = ref("6921234567890");
-const selectedFormat = ref<BarcodeFormat>("auto");
-const barWidth = ref(2);
-const barHeight = ref(88);
-const lineColor = ref("#111827");
-const backgroundColor = ref("#ffffff");
-const showText = ref(true);
-const batchText = ref("");
+const productName = ref<string>(DEFAULT_UI_SETTINGS.productName);
+const barcodeValue = ref<string>(DEFAULT_UI_SETTINGS.barcodeValue);
+const selectedFormat = ref<BarcodeFormat>(DEFAULT_UI_SETTINGS.selectedFormat);
+const twelveDigitMode = ref<TwelveDigitMode>(DEFAULT_UI_SETTINGS.twelveDigitMode);
+const barWidth = ref<number>(DEFAULT_UI_SETTINGS.barWidth);
+const barHeight = ref<number>(DEFAULT_UI_SETTINGS.barHeight);
+const lineColor = ref<string>(DEFAULT_UI_SETTINGS.lineColor);
+const backgroundColor = ref<string>(DEFAULT_UI_SETTINGS.backgroundColor);
+const showText = ref<boolean>(DEFAULT_UI_SETTINGS.showText);
+const batchText = ref<string>("");
 
 // 列表与选择状态
 const items = ref<BarcodeItem[]>([]);
 const activeId = ref<string | null>(null);
 const selectedIds = ref<Set<string>>(new Set());
-const status = ref("准备就绪。输入商品信息后即可生成条形码。");
+const status = ref<string>("准备就绪。输入商品信息后即可生成条形码。");
 const statusKind = ref<"neutral" | "success" | "error">("neutral");
-const busy = ref(false);
+const busy = ref<boolean>(false);
+
+// 批量解析详细日志
+const batchErrors = ref<string[]>([]);
+const batchNotice = ref<string>("");
+
+// 12位数字消歧弹窗状态
+interface TwelveDigitPromptState {
+  mode: "single" | "batch";
+  sampleCodes: string[];
+  upcValidSample?: boolean;
+  ean13PreviewSample?: string;
+  count: number;
+  pendingRows?: ParsedRow[];
+  extraColumnLines?: number[];
+}
+const pendingTwelveDigitPrompt = ref<TwelveDigitPromptState | null>(null);
+const rememberTwelveDigitChoice = ref<boolean>(false);
 
 // 批量导出配置弹窗状态
-const isExportModalOpen = ref(false);
+const isExportModalOpen = ref<boolean>(false);
 const exportScope = ref<"all" | "selected">("all");
 const exportConfig = reactive({
-  format: "png" as ExportFormat,
-  scale: 2 as ImageScale,
-  target: (isTauri ? "zip" : "zip") as ExportTarget,
-  namingPattern: "index-name-code" as NamingPattern,
-  includeCsv: true,
-  includeJson: false,
+  format: DEFAULT_UI_SETTINGS.exportConfig.format as ExportFormat,
+  scale: DEFAULT_UI_SETTINGS.exportConfig.scale as ImageScale,
+  target: DEFAULT_UI_SETTINGS.exportConfig.target as ExportTarget,
+  namingPattern: DEFAULT_UI_SETTINGS.exportConfig.namingPattern as NamingPattern,
+  includeCsv: DEFAULT_UI_SETTINGS.exportConfig.includeCsv,
+  includeJson: DEFAULT_UI_SETTINGS.exportConfig.includeJson,
 });
 
 // 批量打印弹窗状态
-const isPrintModalOpen = ref(false);
+const isPrintModalOpen = ref<boolean>(false);
+const printModalInitialScope = ref<"all" | "selected">("all");
+const printSettingsRevision = ref<number>(0);
 
 // 导出进度状态
-const isExporting = ref(false);
+const isExporting = ref<boolean>(false);
 const exportProgress = reactive({
   current: 0,
   total: 0,
@@ -88,40 +110,40 @@ const exportProgress = reactive({
   message: "",
 });
 
-// 单条导出菜单下拉
-const showSingleDropdown = ref(false);
-const showSettingsDropdown = ref(false);
+// 下拉与隐藏文件选择
+const showSingleDropdown = ref<boolean>(false);
+const showSettingsDropdown = ref<boolean>(false);
 const backupFileInput = ref<HTMLInputElement | null>(null);
 
-const UI_STORAGE_KEY = "goods_barcode_ui_settings_v1";
-
-// 加载已保存的 UI 设置
-function loadSavedUiSettings() {
+function loadSavedUiSettings(): void {
   try {
     const raw = localStorage.getItem(UI_STORAGE_KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (parsed.selectedFormat) selectedFormat.value = parsed.selectedFormat;
-    if (typeof parsed.barWidth === "number") barWidth.value = parsed.barWidth;
-    if (typeof parsed.barHeight === "number") barHeight.value = parsed.barHeight;
-    if (parsed.lineColor) lineColor.value = parsed.lineColor;
-    if (parsed.backgroundColor) backgroundColor.value = parsed.backgroundColor;
-    if (typeof parsed.showText === "boolean") showText.value = parsed.showText;
-    if (parsed.productName) productName.value = parsed.productName;
-    if (parsed.barcodeValue) barcodeValue.value = parsed.barcodeValue;
-    if (parsed.exportConfig && typeof parsed.exportConfig === "object") {
-      Object.assign(exportConfig, parsed.exportConfig);
+    const parsed: unknown = JSON.parse(raw);
+    const sanitized = sanitizeUiSettings(parsed);
+    selectedFormat.value = sanitized.selectedFormat;
+    twelveDigitMode.value = sanitized.twelveDigitMode;
+    barWidth.value = sanitized.barWidth;
+    barHeight.value = sanitized.barHeight;
+    lineColor.value = sanitized.lineColor;
+    backgroundColor.value = sanitized.backgroundColor;
+    showText.value = sanitized.showText;
+    productName.value = sanitized.productName;
+    barcodeValue.value = sanitized.barcodeValue;
+    Object.assign(exportConfig, sanitized.exportConfig);
+    if (!IS_TAURI && exportConfig.target === "folder") {
+      exportConfig.target = "zip";
     }
   } catch (err) {
     console.error("加载UI设置失败:", err);
   }
 }
 
-// 保存 UI 设置到本地存储
-function saveUiSettings() {
+function saveUiSettings(): void {
   try {
     const payload = {
       selectedFormat: selectedFormat.value,
+      twelveDigitMode: twelveDigitMode.value,
       barWidth: barWidth.value,
       barHeight: barHeight.value,
       lineColor: lineColor.value,
@@ -137,30 +159,28 @@ function saveUiSettings() {
   }
 }
 
-// 深度监听所有 UI 设置，自动保存
 watch(
-  [selectedFormat, barWidth, barHeight, lineColor, backgroundColor, showText, productName, barcodeValue, exportConfig],
+  [selectedFormat, twelveDigitMode, barWidth, barHeight, lineColor, backgroundColor, showText, productName, barcodeValue, exportConfig],
   () => {
     saveUiSettings();
   },
   { deep: true }
 );
 
-// 初始化加载
 loadSavedUiSettings();
 
-// 优雅展示与全局事件处理
-onMounted(async () => {
-  // 点击外部自动收起下拉菜单
-  window.addEventListener("click", (e) => {
-    const target = e.target as HTMLElement | null;
-    if (!target?.closest(".dropdown-wrap")) {
-      showSettingsDropdown.value = false;
-      showSingleDropdown.value = false;
-    }
-  });
+function handleWindowClick(e: MouseEvent): void {
+  const target = e.target as HTMLElement | null;
+  if (!target?.closest(".dropdown-wrap")) {
+    showSettingsDropdown.value = false;
+    showSingleDropdown.value = false;
+  }
+}
 
-  if (isTauri) {
+onMounted(async () => {
+  window.addEventListener("click", handleWindowClick);
+
+  if (IS_TAURI) {
     try {
       const appWindow = getCurrentWebviewWindow();
       await nextTick();
@@ -176,41 +196,34 @@ onMounted(async () => {
   }
 });
 
-// 导出全量配置包（换电脑备份迁移）
-async function exportFullBackupConfig() {
+onBeforeUnmount(() => {
+  window.removeEventListener("click", handleWindowClick);
+});
+
+async function exportFullBackupConfig(): Promise<void> {
   showSettingsDropdown.value = false;
   try {
     saveUiSettings();
 
-    let savedUi = {};
+    let savedUi: unknown = {};
     try {
       savedUi = JSON.parse(localStorage.getItem(UI_STORAGE_KEY) || "{}");
     } catch {
       savedUi = {};
     }
 
-    let savedPrint = {};
+    let savedPrint: unknown = {};
     try {
-      savedPrint = JSON.parse(localStorage.getItem("goods_barcode_print_settings_v1") || "{}");
+      savedPrint = JSON.parse(localStorage.getItem(PRINT_CONFIG_STORAGE_KEY) || "{}");
     } catch {
       savedPrint = {};
     }
 
     const backupData = {
-      app: "goods-barcode-studio",
-      version: "0.1.1",
+      app: APP_ID,
+      version: APP_VERSION,
       exportedAt: new Date().toISOString(),
-      uiSettings: Object.keys(savedUi).length > 0 ? savedUi : {
-        selectedFormat: selectedFormat.value,
-        barWidth: barWidth.value,
-        barHeight: barHeight.value,
-        lineColor: lineColor.value,
-        backgroundColor: backgroundColor.value,
-        showText: showText.value,
-        productName: productName.value,
-        barcodeValue: barcodeValue.value,
-        exportConfig: { ...exportConfig },
-      },
+      uiSettings: sanitizeUiSettings(savedUi),
       printSettings: savedPrint,
     };
 
@@ -218,7 +231,7 @@ async function exportFullBackupConfig() {
     const fileName = `条码工坊_配置备份_${new Date().toISOString().slice(0, 10)}.json`;
     const payload = new TextEncoder().encode(jsonStr);
 
-    if (isTauri) {
+    if (IS_TAURI) {
       const path = await save({
         defaultPath: fileName,
         filters: [{ name: "JSON 配置文件", extensions: ["json"] }],
@@ -236,31 +249,29 @@ async function exportFullBackupConfig() {
   }
 }
 
-// 导入全量配置数据（内部解析应用）
-function applyBackupJson(jsonText: string) {
+function applyBackupJson(jsonText: string): void {
   try {
-    const data = JSON.parse(jsonText);
-    if (!data || typeof data !== "object") {
-      throw new Error("无效的 JSON 格式");
-    }
-    if (data.uiSettings && typeof data.uiSettings === "object") {
-      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(data.uiSettings));
+    const validated = parseAndValidateBackup(jsonText);
+
+    if (validated.uiSettings) {
+      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(validated.uiSettings));
       loadSavedUiSettings();
     }
-    if (data.printSettings && typeof data.printSettings === "object") {
-      localStorage.setItem("goods_barcode_print_settings_v1", JSON.stringify(data.printSettings));
+    if (validated.printSettings) {
+      localStorage.setItem(PRINT_CONFIG_STORAGE_KEY, JSON.stringify(validated.printSettings));
+      printSettingsRevision.value += 1;
     }
-    setStatus("已成功导入配置！所有条码生成参数、导出习惯与打印模板均已同步恢复。", "success");
+
+    setStatus("已通过校验并成功导入配置！生成参数、导出偏好与打印模板已同步更新。", "success");
   } catch (err) {
     console.error("导入配置失败:", err);
-    setStatus("导入失败：所选文件不是有效的条码工坊备份配置。", "error");
+    setStatus(err instanceof Error ? `导入失败：${err.message}` : "导入失败：所选文件不是有效的条码工坊备份配置。", "error");
   }
 }
 
-// 触发选择备份文件
-async function triggerImportConfig() {
+async function triggerImportConfig(): Promise<void> {
   showSettingsDropdown.value = false;
-  if (isTauri) {
+  if (IS_TAURI) {
     try {
       const selected = await open({
         multiple: false,
@@ -278,43 +289,62 @@ async function triggerImportConfig() {
   backupFileInput.value?.click();
 }
 
-// 导入全量配置包（换电脑恢复）
-function handleImportConfigFile(event: Event) {
+function handleImportConfigFile(event: Event): void {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
 
   const reader = new FileReader();
   reader.onload = (e) => {
-    const text = (e.target?.result as string) || "";
+    const text = typeof e.target?.result === "string" ? e.target.result : "";
     applyBackupJson(text);
+  };
+  reader.onerror = () => {
+    setStatus("读取备份文件失败，请检查文件权限或重试。", "error");
   };
   reader.readAsText(file);
   input.value = "";
 }
 
 // 计算属性
-const activeItem = computed(() => items.value.find((item) => item.id === activeId.value) ?? items.value[0] ?? null);
-const currentFormatNote = computed(() => formatOptions.find((item) => item.value === selectedFormat.value)?.note ?? "");
+const activeItem = computed<BarcodeItem | null>(
+  () => items.value.find((item) => item.id === activeId.value) ?? items.value[0] ?? null
+);
+const currentFormatNote = computed<string>(
+  () => formatOptions.find((item) => item.value === selectedFormat.value)?.note ?? ""
+);
 
-const isAllSelected = computed(() => {
-  return items.value.length > 0 && selectedIds.value.size === items.value.length;
+const activeItemStyleDiffers = computed<boolean>(() => {
+  const cur = activeItem.value;
+  if (!cur) return false;
+  const p = cur.renderParams;
+  return (
+    p.barWidth !== Number(barWidth.value) ||
+    p.barHeight !== Number(barHeight.value) ||
+    p.lineColor !== lineColor.value ||
+    p.backgroundColor !== backgroundColor.value ||
+    p.showText !== showText.value
+  );
 });
 
-const isSomeSelected = computed(() => {
-  return selectedIds.value.size > 0 && selectedIds.value.size < items.value.length;
-});
+const isAllSelected = computed<boolean>(
+  () => items.value.length > 0 && selectedIds.value.size === items.value.length
+);
 
-const selectedCount = computed(() => selectedIds.value.size);
+const isSomeSelected = computed<boolean>(
+  () => selectedIds.value.size > 0 && selectedIds.value.size < items.value.length
+);
 
-const exportTargetItems = computed(() => {
+const selectedCount = computed<number>(() => selectedIds.value.size);
+
+const exportTargetItems = computed<BarcodeItem[]>(() => {
   if (exportScope.value === "selected" && selectedIds.value.size > 0) {
     return items.value.filter((it) => selectedIds.value.has(it.id));
   }
   return items.value;
 });
 
-const previewSampleFileName = computed(() => {
+const previewSampleFileName = computed<string>(() => {
   const sample = exportTargetItems.value[0] || { name: "经典咖啡豆 250g", value: "6921234567890" };
   const base = formatFileNameBody(sample, 0, exportConfig.namingPattern);
   if (exportConfig.format === "both") {
@@ -324,83 +354,68 @@ const previewSampleFileName = computed(() => {
   return `${base}.${ext}`;
 });
 
-function checksum(value: string): number {
-  let sum = 0;
-  for (let index = value.length - 1, position = 1; index >= 0; index -= 1, position += 1) {
-    sum += Number(value[index]) * (position % 2 === 1 ? 3 : 1);
-  }
-  return (10 - (sum % 10)) % 10;
-}
-
-function normalizeRetailValue(value: string, format: ResolvedBarcodeFormat): string {
-  const compact = value.replace(/\s|-/g, "");
-  const expectedLength = format === "EAN13" ? 13 : format === "EAN8" ? 8 : 12;
-  const bodyLength = expectedLength - 1;
-
-  if (!/^\d+$/.test(compact)) throw new Error(`${format} 仅支持数字。`);
-  if (compact.length === bodyLength) return `${compact}${checksum(compact)}`;
-  if (compact.length !== expectedLength) {
-    throw new Error(`${format} 需要 ${bodyLength} 位数据（自动补校验位）或完整 ${expectedLength} 位编码。`);
-  }
-  if (checksum(compact.slice(0, -1)) !== Number(compact[compact.length - 1])) {
-    throw new Error(`${format} 的校验位不正确。请核对输入，或仅输入前 ${bodyLength} 位数据。`);
-  }
-  return compact;
-}
-
-function resolveFormat(value: string, requested: BarcodeFormat): ResolvedBarcodeFormat {
-  if (requested !== "auto") return requested;
-  const compact = value.replace(/\s|-/g, "");
-  if (/^\d{12,13}$/.test(compact)) return "EAN13";
-  if (/^\d{7,8}$/.test(compact)) return "EAN8";
-  return "CODE128";
-}
-
-function buildSvg(value: string, requestedFormat: BarcodeFormat): { svg: string; value: string; format: ResolvedBarcodeFormat } {
-  if (!value.trim()) throw new Error("请输入条形码内容。");
-  const format = resolveFormat(value, requestedFormat);
-  const normalized = format === "CODE128" ? value.trim() : normalizeRetailValue(value, format);
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-
-  JsBarcode(svg, normalized, {
-    format,
-    width: Number(barWidth.value),
-    height: Number(barHeight.value),
-    displayValue: showText.value,
+function currentRenderParams(): BarcodeRenderParams {
+  return {
+    barWidth: Number(barWidth.value),
+    barHeight: Number(barHeight.value),
     lineColor: lineColor.value,
-    background: backgroundColor.value,
-    margin: 12,
-    font: "monospace",
-    fontSize: 16,
-    textMargin: 3,
-    flat: true,
-  });
-
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", `商品条形码 ${normalized}`);
-  return { svg: new XMLSerializer().serializeToString(svg), value: normalized, format };
+    backgroundColor: backgroundColor.value,
+    showText: showText.value,
+  };
 }
 
-function createItem(name: string, value: string): BarcodeItem {
-  const barcode = buildSvg(value, selectedFormat.value);
+function createItem(
+  name: string,
+  value: string,
+  twelveDigitPreference?: "UPC" | "EAN13"
+): BarcodeItem {
+  const params = currentRenderParams();
+  const built = renderBarcodeSvg(value, selectedFormat.value, params, twelveDigitPreference);
   return {
     id: crypto.randomUUID(),
-    name: name.trim() || barcode.value,
-    value: barcode.value,
-    format: barcode.format,
-    svg: barcode.svg,
+    name: name.trim() || built.value,
+    value: built.value,
+    format: built.format,
+    svg: built.svg,
+    svgWidthPx: built.svgWidthPx,
+    svgHeightPx: built.svgHeightPx,
+    barWidthPx: params.barWidth,
+    lineColor: params.lineColor,
+    backgroundColor: params.backgroundColor,
+    showText: params.showText,
+    renderParams: params,
     createdAt: new Date().toLocaleString("zh-CN", { hour12: false }),
   };
 }
 
-function setStatus(message: string, kind: "neutral" | "success" | "error" = "neutral") {
+function applyStyleToActiveItem(): void {
+  const cur = activeItem.value;
+  if (!cur) return;
+  try {
+    const params = currentRenderParams();
+    const built = renderBarcodeSvg(cur.value, cur.format, params);
+    cur.svg = built.svg;
+    cur.svgWidthPx = built.svgWidthPx;
+    cur.svgHeightPx = built.svgHeightPx;
+    cur.barWidthPx = params.barWidth;
+    cur.lineColor = params.lineColor;
+    cur.backgroundColor = params.backgroundColor;
+    cur.showText = params.showText;
+    cur.renderParams = params;
+    setStatus(`已将当前样式更新到“${cur.name}”。`, "success");
+  } catch (error) {
+    setStatus(error instanceof Error ? error.message : "样式应用失败。", "error");
+  }
+}
+
+function setStatus(message: string, kind: "neutral" | "success" | "error" = "neutral"): void {
   status.value = message;
   statusKind.value = kind;
 }
 
-function generateSingle() {
+function executeSingleGeneration(twelveDigitPreference?: "UPC" | "EAN13"): void {
   try {
-    const item = createItem(productName.value, barcodeValue.value);
+    const item = createItem(productName.value, barcodeValue.value, twelveDigitPreference);
     items.value.unshift(item);
     activeId.value = item.id;
     selectedIds.value.add(item.id);
@@ -410,53 +425,147 @@ function generateSingle() {
   }
 }
 
-function parseBatchText(source: string): ParsedRow[] {
-  const rows: ParsedRow[] = [];
-  source.split(/\r?\n/).forEach((rawLine, index) => {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) return;
-    const cells = line.split(/[\t,;]/).map((cell) => cell.trim());
-    const [first, second] = cells;
-    const isHeader = index === 0 && /^(商品名称|名称|name)$/i.test(first) && /^(条码|编码|code|barcode)$/i.test(second ?? "");
-    if (isHeader) return;
-    rows.push({ name: second ? first : `商品-${rows.length + 1}`, value: second || first, line: index + 1 });
-  });
-  return rows;
+function generateSingle(): void {
+  if (!barcodeValue.value.trim()) {
+    setStatus("请输入条形码内容。", "error");
+    return;
+  }
+
+  if (selectedFormat.value === "auto") {
+    const detection = detectAutoFormat(barcodeValue.value);
+    if (detection.status === "ambiguous_12") {
+      if (twelveDigitMode.value === "ask") {
+        rememberTwelveDigitChoice.value = false;
+        pendingTwelveDigitPrompt.value = {
+          mode: "single",
+          sampleCodes: [detection.compact],
+          upcValidSample: detection.upcValid,
+          ean13PreviewSample: detection.ean13Preview,
+          count: 1,
+        };
+        return;
+      }
+      executeSingleGeneration(twelveDigitMode.value);
+      return;
+    }
+  }
+
+  executeSingleGeneration();
 }
 
-function generateBatch() {
-  const rows = parseBatchText(batchText.value);
-  if (rows.length === 0) {
+async function executeBatchGeneration(
+  rows: ParsedRow[],
+  extraColumnLines: number[],
+  twelveDigitPreference?: "UPC" | "EAN13"
+): Promise<void> {
+  busy.value = true;
+  batchErrors.value = [];
+  batchNotice.value = extraColumnLines.length
+    ? `注意：第 ${extraColumnLines.join("、")} 行超过 2 列，已忽略第 3 列起的多余字段；若品名含逗号请用英文双引号 "..." 包裹。`
+    : "";
+
+  try {
+    const created: BarcodeItem[] = [];
+    const errors: string[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      try {
+        created.push(createItem(row.name, row.value, twelveDigitPreference));
+      } catch (error) {
+        errors.push(`第 ${row.line} 行（${row.name}）：${error instanceof Error ? error.message : "生成失败"}`);
+      }
+      if (i > 0 && i % 25 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    if (created.length) {
+      items.value.unshift(...created);
+      activeId.value = created[0].id;
+      created.forEach((c) => selectedIds.value.add(c.id));
+    }
+
+    batchErrors.value = errors;
+    setStatus(
+      errors.length
+        ? `已生成 ${created.length} 个，失败 ${errors.length} 个（详见批量区错误清单）。`
+        : `已成功批量生成 ${created.length} 个条形码，已自动勾选。`,
+      errors.length ? "error" : "success"
+    );
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function generateBatch(): Promise<void> {
+  const parsed = parseBatchText(batchText.value);
+  if (parsed.rows.length === 0) {
+    batchErrors.value = [];
+    batchNotice.value = "";
     setStatus("请先粘贴批量数据。每行可使用“商品名称,条码”的格式。", "error");
     return;
   }
-  if (rows.length > 500) {
+  if (parsed.rows.length > 500) {
     setStatus("为确保桌面应用响应稳定，单次最多生成 500 个条形码。", "error");
     return;
   }
 
-  const created: BarcodeItem[] = [];
-  const errors: string[] = [];
-  rows.forEach((row) => {
-    try {
-      created.push(createItem(row.name, row.value));
-    } catch (error) {
-      errors.push(`第 ${row.line} 行：${error instanceof Error ? error.message : "生成失败"}`);
+  if (selectedFormat.value === "auto") {
+    const ambiguousSamples: Array<{ compact: string; upcValid: boolean; ean13Preview: string }> = [];
+    for (const row of parsed.rows) {
+      const det = detectAutoFormat(row.value);
+      if (det.status === "ambiguous_12") {
+        ambiguousSamples.push({
+          compact: det.compact,
+          upcValid: det.upcValid,
+          ean13Preview: det.ean13Preview,
+        });
+      }
     }
-  });
 
-  if (created.length) {
-    items.value.unshift(...created);
-    activeId.value = created[0].id;
-    created.forEach((c) => selectedIds.value.add(c.id));
+    if (ambiguousSamples.length > 0 && twelveDigitMode.value === "ask") {
+      rememberTwelveDigitChoice.value = false;
+      pendingTwelveDigitPrompt.value = {
+        mode: "batch",
+        sampleCodes: ambiguousSamples.slice(0, 3).map((s) => s.compact),
+        upcValidSample: ambiguousSamples[0].upcValid,
+        ean13PreviewSample: ambiguousSamples[0].ean13Preview,
+        count: ambiguousSamples.length,
+        pendingRows: parsed.rows,
+        extraColumnLines: parsed.extraColumnLines,
+      };
+      return;
+    }
+
+    await executeBatchGeneration(
+      parsed.rows,
+      parsed.extraColumnLines,
+      twelveDigitMode.value === "ask" ? undefined : twelveDigitMode.value
+    );
+    return;
   }
-  setStatus(
-    errors.length ? `已生成 ${created.length} 个，跳过 ${errors.length} 个。${errors[0]}` : `已成功批量生成 ${created.length} 个条形码，已自动勾选。`,
-    errors.length ? "error" : "success"
-  );
+
+  await executeBatchGeneration(parsed.rows, parsed.extraColumnLines);
 }
 
-function fillExample() {
+async function resolveTwelveDigitPrompt(choice: "UPC" | "EAN13"): Promise<void> {
+  const prompt = pendingTwelveDigitPrompt.value;
+  pendingTwelveDigitPrompt.value = null;
+  if (!prompt) return;
+
+  if (rememberTwelveDigitChoice.value) {
+    twelveDigitMode.value = choice;
+  }
+
+  if (prompt.mode === "single") {
+    executeSingleGeneration(choice);
+  } else if (prompt.pendingRows) {
+    await executeBatchGeneration(prompt.pendingRows, prompt.extraColumnLines ?? [], choice);
+  }
+}
+
+function fillExample(): void {
   batchText.value = [
     "商品名称,条码",
     "经典咖啡豆 250g,6921234567890",
@@ -464,11 +573,13 @@ function fillExample() {
     "会员礼盒,SKU-GIFT-2026-01",
     "天然苏打水,6921234567913",
   ].join("\n");
+  batchErrors.value = [];
+  batchNotice.value = "";
   setStatus("已填充示例数据。可直接点击“批量生成”。", "neutral");
 }
 
 // 选择管理
-function toggleSelect(id: string) {
+function toggleSelect(id: string): void {
   if (selectedIds.value.has(id)) {
     selectedIds.value.delete(id);
   } else {
@@ -476,7 +587,7 @@ function toggleSelect(id: string) {
   }
 }
 
-function toggleSelectAll() {
+function toggleSelectAll(): void {
   if (isAllSelected.value) {
     selectedIds.value.clear();
   } else {
@@ -484,7 +595,7 @@ function toggleSelectAll() {
   }
 }
 
-function deleteSelected() {
+function deleteSelected(): void {
   if (!selectedIds.value.size) return;
   const count = selectedIds.value.size;
   items.value = items.value.filter((i) => !selectedIds.value.has(i.id));
@@ -495,7 +606,7 @@ function deleteSelected() {
   setStatus(`已删除选中的 ${count} 个条码。`, "neutral");
 }
 
-function removeItem(id: string) {
+function removeItem(id: string): void {
   const index = items.value.findIndex((item) => item.id === id);
   if (index < 0) return;
   const [removed] = items.value.splice(index, 1);
@@ -504,23 +615,26 @@ function removeItem(id: string) {
   setStatus(`已移除“${removed.name}”。`, "neutral");
 }
 
-function clearItems() {
+function clearItems(): void {
   items.value = [];
   selectedIds.value.clear();
   activeId.value = null;
   setStatus("已清空本次生成结果。", "neutral");
 }
 
-// 单项导出函数
-async function exportSingleItem(item: BarcodeItem, format: "svg" | "png" | "jpeg" | "webp", scale: ImageScale = 2) {
+async function exportSingleItem(
+  item: BarcodeItem,
+  format: SingleExportFormat,
+  scale: ImageScale = 2
+): Promise<void> {
   showSingleDropdown.value = false;
   try {
     busy.value = true;
     const bodyName = formatFileNameBody(item, 0, "name-code");
-    const converted = await convertBarcode(item, format, scale, backgroundColor.value);
+    const converted = await convertBarcode(item, format, scale, item.renderParams.backgroundColor);
     const fileName = `${bodyName}.${converted.extension}`;
 
-    if (isTauri) {
+    if (IS_TAURI) {
       const filterName = `${format.toUpperCase()} 图像文件`;
       const path = await save({
         defaultPath: fileName,
@@ -540,11 +654,10 @@ async function exportSingleItem(item: BarcodeItem, format: "svg" | "png" | "jpeg
   }
 }
 
-// 复制单项
-async function handleCopyImage(item: BarcodeItem) {
+async function handleCopyImage(item: BarcodeItem): Promise<void> {
   try {
     busy.value = true;
-    await copyImageToClipboard(item.svg, 2, backgroundColor.value);
+    await copyImageToClipboard(item.svg, 2, item.renderParams.backgroundColor);
     setStatus("已将高清 PNG 条码复制到剪贴板！可直接在聊天软件或文档中粘贴。", "success");
   } catch (error) {
     setStatus(error instanceof Error ? `复制失败：${error.message}` : "复制失败", "error");
@@ -553,52 +666,43 @@ async function handleCopyImage(item: BarcodeItem) {
   }
 }
 
-async function handleCopySvg(item: BarcodeItem) {
+async function handleCopySvg(item: BarcodeItem): Promise<void> {
   try {
     await copyTextToClipboard(item.svg);
     setStatus("已复制 SVG 源码到剪贴板。", "success");
-  } catch (error) {
+  } catch {
     setStatus("复制失败。", "error");
   }
 }
 
-async function handleCopyCode(item: BarcodeItem) {
+async function handleCopyCode(item: BarcodeItem): Promise<void> {
   try {
     await copyTextToClipboard(item.value);
     setStatus(`已复制条码值：${item.value}`, "success");
-  } catch (error) {
+  } catch {
     setStatus("复制失败。", "error");
   }
 }
 
-// 打开批量导出配置弹窗
-function openExportModal(scope: "all" | "selected" = "all") {
+function openExportModal(scope: "all" | "selected" = "all"): void {
   if (!items.value.length) {
     setStatus("暂无生成的条码可供导出。", "error");
     return;
   }
-  if (scope === "selected" && selectedIds.value.size === 0) {
-    exportScope.value = "all";
-  } else {
-    exportScope.value = scope;
-  }
+  exportScope.value = scope === "selected" && selectedIds.value.size > 0 ? "selected" : "all";
   isExportModalOpen.value = true;
 }
 
-// 打开批量打印弹窗
-function openPrintModal(scope: "all" | "selected" = "all") {
+function openPrintModal(scope: "all" | "selected" = "all"): void {
   if (!items.value.length) {
     setStatus("暂无生成的条码可供打印。", "error");
     return;
   }
-  if (scope === "all") {
-    selectedIds.value.clear();
-  }
+  printModalInitialScope.value = scope === "selected" && selectedIds.value.size > 0 ? "selected" : "all";
   isPrintModalOpen.value = true;
 }
 
-// 执行批量导出逻辑
-async function executeBatchExport() {
+async function executeBatchExport(): Promise<void> {
   const targetList = exportTargetItems.value;
   if (!targetList.length) {
     setStatus("没有需要导出的条码。", "error");
@@ -612,64 +716,25 @@ async function executeBatchExport() {
   exportProgress.message = "正在初始化导出任务...";
 
   try {
-    const isBoth = exportConfig.format === "both";
-    const formatsToExport: Array<"svg" | "png" | "jpeg" | "webp"> = isBoth ? ["svg", "png"] : [exportConfig.format as any];
-    const generatedFiles: Array<{ fileName: string; folder?: string; bytes: Uint8Array }> = [];
-    const manifestEntries: Array<{ index: number; name: string; value: string; format: string; fileName: string }> = [];
+    const built = await buildBatchExportFiles(targetList, {
+      format: exportConfig.format,
+      scale: exportConfig.scale,
+      namingPattern: exportConfig.namingPattern,
+      includeCsv: exportConfig.includeCsv,
+      includeJson: exportConfig.includeJson,
+      backgroundColor: backgroundColor.value,
+      onProgress: (current, total, message) => {
+        exportProgress.current = current;
+        exportProgress.total = total;
+        exportProgress.percent = Math.round((current / Math.max(1, total)) * 85);
+        exportProgress.message = message;
+      },
+    });
 
-    // 逐个转换条码
-    for (let i = 0; i < targetList.length; i++) {
-      const item = targetList[i];
-      exportProgress.current = i + 1;
-      exportProgress.percent = Math.round(((i + 1) / targetList.length) * 85);
-      exportProgress.message = `正在处理 (${i + 1}/${targetList.length})：${item.name}...`;
+    const renameNote =
+      built.renamedCount > 0 ? `（${built.renamedCount} 个重名项已自动添加序号防覆盖）` : "";
 
-      const baseName = formatFileNameBody(item, i, exportConfig.namingPattern);
-
-      for (const fmt of formatsToExport) {
-        const converted = await convertBarcode(item, fmt, exportConfig.scale, backgroundColor.value);
-        const fileName = `${baseName}.${converted.extension}`;
-        const folder = isBoth ? (fmt === "svg" ? "svg" : "png") : undefined;
-
-        generatedFiles.push({
-          fileName,
-          folder,
-          bytes: converted.bytes,
-        });
-
-        if (fmt === formatsToExport[0]) {
-          manifestEntries.push({
-            index: i + 1,
-            name: item.name,
-            value: item.value,
-            format: item.format,
-            fileName: isBoth ? `svg/${fileName}` : fileName,
-          });
-        }
-      }
-    }
-
-    // 附加清单文件
-    if (exportConfig.includeCsv) {
-      exportProgress.message = "正在生成 Excel 清单文件 (CSV)...";
-      const csvBytes = generateCsvManifest(manifestEntries);
-      generatedFiles.push({
-        fileName: "商品条形码清单.csv",
-        bytes: csvBytes,
-      });
-    }
-
-    if (exportConfig.includeJson) {
-      exportProgress.message = "正在生成 JSON 数据文件...";
-      const jsonBytes = generateJsonManifest(manifestEntries);
-      generatedFiles.push({
-        fileName: "清单数据.json",
-        bytes: jsonBytes,
-      });
-    }
-
-    // 根据目标方式保存 (ZIP 或 文件夹)
-    if (exportConfig.target === "folder" && isTauri) {
+    if (exportConfig.target === "folder" && IS_TAURI) {
       exportProgress.message = "正在选择目标保存文件夹...";
       const selectedDir = await open({
         directory: true,
@@ -682,23 +747,34 @@ async function executeBatchExport() {
         return;
       }
 
-      exportProgress.message = "正在向本地文件夹写入文件...";
+      exportProgress.message = "正在创建目录并写入本地文件...";
       const cleanDir = selectedDir.replace(/[\\/]+$/, "");
+      const createdSubDirs = new Set<string>();
 
-      for (let i = 0; i < generatedFiles.length; i++) {
-        const file = generatedFiles[i];
-        exportProgress.message = `正在保存本地文件 (${i + 1}/${generatedFiles.length})：${file.fileName}...`;
-        const filePath = file.folder ? `${cleanDir}/${file.folder}/${file.fileName}` : `${cleanDir}/${file.fileName}`;
-        await writeFile(filePath, file.bytes);
+      for (let i = 0; i < built.files.length; i++) {
+        const file = built.files[i];
+        exportProgress.message = `正在保存本地文件 (${i + 1}/${built.files.length})：${file.fileName}...`;
+        exportProgress.percent = 85 + Math.round(((i + 1) / Math.max(1, built.files.length)) * 15);
+
+        if (file.folder) {
+          const subDirPath = `${cleanDir}/${file.folder}`;
+          if (!createdSubDirs.has(subDirPath)) {
+            await mkdir(subDirPath, { recursive: true });
+            createdSubDirs.add(subDirPath);
+          }
+          await writeFile(`${subDirPath}/${file.fileName}`, file.bytes);
+        } else {
+          await writeFile(`${cleanDir}/${file.fileName}`, file.bytes);
+        }
       }
 
-      setStatus(`批量导出成功！已将 ${targetList.length} 个条码保存至文件夹：${selectedDir}`, "success");
+      setStatus(`批量导出成功！已将 ${targetList.length} 个条码保存至文件夹：${selectedDir}${renameNote}`, "success");
     } else {
-      // ZIP 压缩包模式
       exportProgress.message = "正在打包生成 ZIP 压缩文件...";
+      const { default: JSZip } = await import("jszip");
       const archive = new JSZip();
 
-      generatedFiles.forEach((file) => {
+      built.files.forEach((file) => {
         if (file.folder) {
           archive.folder(file.folder)?.file(file.fileName, file.bytes);
         } else {
@@ -716,7 +792,7 @@ async function executeBatchExport() {
 
       const zipFileName = `商品条码_${exportConfig.format.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.zip`;
 
-      if (isTauri) {
+      if (IS_TAURI) {
         const savePath = await save({
           defaultPath: zipFileName,
           filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
@@ -726,10 +802,10 @@ async function executeBatchExport() {
           return;
         }
         await writeFile(savePath, zipBytes);
-        setStatus(`已成功导出 ${targetList.length} 个条形码的 ZIP 压缩包！`, "success");
+        setStatus(`已成功导出 ${targetList.length} 个条形码的 ZIP 压缩包！${renameNote}`, "success");
       } else {
         triggerBrowserDownload(new Blob([zipBytes], { type: "application/zip" }), zipFileName);
-        setStatus(`已下载 ${targetList.length} 个条形码的 ZIP 压缩包！`, "success");
+        setStatus(`已下载 ${targetList.length} 个条形码的 ZIP 压缩包！${renameNote}`, "success");
       }
     }
 
@@ -753,8 +829,8 @@ async function executeBatchExport() {
         </div>
       </div>
       <div class="topbar-actions">
-        <span class="desktop-badge">{{ isTauri ? "桌面专业版" : "浏览器环境" }}</span>
-        
+        <span class="desktop-badge">{{ IS_TAURI ? "桌面专业版" : "浏览器环境" }}</span>
+
         <div class="dropdown-wrap">
           <button
             class="button button-secondary"
@@ -798,7 +874,7 @@ async function executeBatchExport() {
         <p class="eyebrow">BARCODE VECTOR & HD BITMAP STUDIO</p>
         <h2>为每一件商品，建立清晰的身份。</h2>
         <p>
-          支持单条精细设计与 500+ 条批量生成。支持 <strong>SVG 无损矢量</strong>、<strong>PNG 高清/超清位图</strong>、<strong>JPG</strong>、<strong>WebP</strong>、<strong>CSV Excel 清单</strong> 多格式批量导出，以及 <strong>热敏标签/A4拼版批量打印</strong>。
+          支持单条精细设计与单次最多 500 条批量生成。支持 <strong>SVG 无损矢量</strong>、<strong>PNG 高清/超清位图</strong>、<strong>JPG</strong>、<strong>WebP</strong>、<strong>CSV Excel 清单</strong> 多格式批量导出，以及 <strong>热敏标签/平张拼版批量打印</strong>。
         </p>
       </div>
       <dl class="quick-stats">
@@ -846,6 +922,14 @@ async function executeBatchExport() {
             </select>
             <small>{{ currentFormatNote }}</small>
           </label>
+          <label v-if="selectedFormat === 'auto'" class="field field-full">
+            <span>12 位纯数字识别策略</span>
+            <select v-model="twelveDigitMode">
+              <option value="ask">每次询问（区分 12 位 UPC-A 与 EAN-13 本体，防误判）</option>
+              <option value="UPC">优先按 UPC-A（12位完整商品条码）</option>
+              <option value="EAN13">优先按 EAN-13（12位本体自动补第13位校验位）</option>
+            </select>
+          </label>
           <label class="field">
             <span>线条宽度 <b>{{ barWidth }}px</b></span>
             <input v-model.number="barWidth" type="range" min="1" max="4" step="0.5" />
@@ -875,6 +959,14 @@ async function executeBatchExport() {
         </div>
         <button class="button button-primary button-wide" @click="generateSingle">
           生成条形码 <span>→</span>
+        </button>
+        <button
+          v-if="activeItemStyleDiffers"
+          class="button button-secondary button-wide"
+          style="margin-top: 10px;"
+          @click="applyStyleToActiveItem"
+        >
+          将当前样式应用到预览条码
         </button>
       </aside>
 
@@ -922,7 +1014,7 @@ async function executeBatchExport() {
                 更多 ▾
               </button>
               <div v-if="showSingleDropdown" class="dropdown-menu">
-                <button @click="exportSingleItem(activeItem, 'png', 4)">PNG 4x (300DPI 印刷)</button>
+                <button @click="exportSingleItem(activeItem, 'png', 4)">PNG 4x (超清位图 · 400% 倍率)</button>
                 <button @click="exportSingleItem(activeItem, 'jpeg')">JPG 标准位图</button>
                 <button @click="exportSingleItem(activeItem, 'webp')">WebP 网页格式</button>
                 <hr />
@@ -948,7 +1040,7 @@ async function executeBatchExport() {
           </div>
         </div>
         <p>
-          每行一条记录，可使用 <strong>商品名称,条码</strong>、制表符或分号分隔；首行可包含“商品名称,条码”表头。
+          每行一条记录，可使用 <strong>商品名称,条码</strong>、制表符或分号分隔（品名含逗号可用双引号包裹）；首条非空行可包含“商品名称,条码”表头。
         </p>
         <div class="batch-tips">
           <span>最多 500 条</span>
@@ -964,7 +1056,16 @@ async function executeBatchExport() {
         ></textarea>
         <div class="batch-actions">
           <button class="text-button" @click="fillExample">填充示例</button>
-          <button class="button button-primary" @click="generateBatch">批量生成 <span>→</span></button>
+          <button class="button button-primary" :disabled="busy" @click="generateBatch">批量生成 <span>→</span></button>
+        </div>
+        <div v-if="batchNotice" class="batch-feedback batch-feedback-warn">
+          {{ batchNotice }}
+        </div>
+        <div v-if="batchErrors.length" class="batch-feedback batch-feedback-error">
+          <strong>以下 {{ batchErrors.length }} 条记录生成失败：</strong>
+          <ul>
+            <li v-for="(err, idx) in batchErrors" :key="idx">{{ err }}</li>
+          </ul>
         </div>
       </div>
     </section>
@@ -1027,7 +1128,6 @@ async function executeBatchExport() {
           :class="{ active: item.id === activeItem?.id, selected: selectedIds.has(item.id) }"
           @click="activeId = item.id"
         >
-          <!-- 勾选框 -->
           <div class="card-select" @click.stop>
             <input
               type="checkbox"
@@ -1061,6 +1161,58 @@ async function executeBatchExport() {
       <p>{{ status }}</p>
       <span>本地计算 · 多格式矢量/高清输出 · 毫米级批量打印</span>
     </footer>
+
+    <!-- 12位数字智能识别消歧弹窗 -->
+    <div v-if="pendingTwelveDigitPrompt" class="modal-overlay" @click.self="pendingTwelveDigitPrompt = null">
+      <div class="modal-card disambiguate-modal-card">
+        <div class="modal-header">
+          <div>
+            <p class="eyebrow">12-DIGIT FORMAT DISAMBIGUATION</p>
+            <h3>确认 12 位数字条码制式</h3>
+          </div>
+          <button class="modal-close" @click="pendingTwelveDigitPrompt = null">×</button>
+        </div>
+        <div class="modal-body">
+          <p class="disambiguate-desc">
+            <template v-if="pendingTwelveDigitPrompt.mode === 'single'">
+              检测到您输入了 12 位纯数字 <code>{{ pendingTwelveDigitPrompt.sampleCodes[0] }}</code>。
+              为避免将完整 12 位 UPC-A 静默改写为 EAN-13，请选择它的实际编码规范：
+            </template>
+            <template v-else>
+              批量数据中包含 {{ pendingTwelveDigitPrompt.count }} 条 12 位纯数字（如
+              <code>{{ pendingTwelveDigitPrompt.sampleCodes.join("、") }}</code>），请选择在智能识别模式下如何处理：
+            </template>
+          </p>
+
+          <div class="disambiguate-options">
+            <button type="button" class="disambiguate-choice" @click="resolveTwelveDigitPrompt('UPC')">
+              <strong>UPC-A（12 位完整商品条码）</strong>
+              <span>保持 12 位长度，直接校验第 12 位校验码</span>
+              <small :class="pendingTwelveDigitPrompt.upcValidSample ? 'tag-valid' : 'tag-warn'">
+                {{
+                  pendingTwelveDigitPrompt.upcValidSample
+                    ? `示例末位校验通过（${pendingTwelveDigitPrompt.sampleCodes[0]}）`
+                    : `示例末位不符合 UPC-A 校验（若为 EAN-13 本体请选下方）`
+                }}
+              </small>
+            </button>
+
+            <button type="button" class="disambiguate-choice" @click="resolveTwelveDigitPrompt('EAN13')">
+              <strong>EAN-13（12 位本体 · 自动补第 13 位校验码）</strong>
+              <span>按 GS1 EAN-13 前 12 位数据计算并补齐第 13 位校验位</span>
+              <small class="tag-info">
+                示例补全结果 → {{ pendingTwelveDigitPrompt.ean13PreviewSample }}
+              </small>
+            </button>
+          </div>
+
+          <label class="checkbox-label" style="margin-top: 14px;">
+            <input type="checkbox" v-model="rememberTwelveDigitChoice" />
+            <span>记住此次选择（后续可在“生成设置 → 12 位纯数字识别策略”随时更改）</span>
+          </label>
+        </div>
+      </div>
+    </div>
 
     <!-- 批量导出模态弹窗 -->
     <div v-if="isExportModalOpen" class="modal-overlay" @click.self="!isExporting && (isExportModalOpen = false)">
@@ -1145,19 +1297,19 @@ async function executeBatchExport() {
 
           <!-- 分辨率倍率 (针对位图格式) -->
           <div class="modal-section" v-if="exportConfig.format !== 'svg'">
-            <label class="section-title">位图清晰度 / 分辨率倍率</label>
+            <label class="section-title">位图清晰度 / 像素倍率</label>
             <div class="pill-group">
               <label class="pill-option" :class="{ active: exportConfig.scale === 1 }">
                 <input type="radio" :value="1" v-model="exportConfig.scale" />
-                <span>1x 标准 (100% 原始尺寸)</span>
+                <span>1x 标准 (100% 像素)</span>
               </label>
               <label class="pill-option" :class="{ active: exportConfig.scale === 2 }">
                 <input type="radio" :value="2" v-model="exportConfig.scale" />
-                <span>2x 高清 (推荐 · 200% 清晰显示)</span>
+                <span>2x 高清 (推荐 · 200% 像素)</span>
               </label>
               <label class="pill-option" :class="{ active: exportConfig.scale === 4 }">
                 <input type="radio" :value="4" v-model="exportConfig.scale" />
-                <span>4x 超清 (300DPI 印刷打印级)</span>
+                <span>4x 超清 (400% 倍率 · 物理排版请用 SVG/打印)</span>
               </label>
             </div>
           </div>
@@ -1172,11 +1324,11 @@ async function executeBatchExport() {
               </label>
               <label
                 class="pill-option"
-                :class="{ active: exportConfig.target === 'folder', disabled: !isTauri }"
-                :title="isTauri ? '直接写入指定本地文件夹' : '仅在桌面客户端支持'"
+                :class="{ active: exportConfig.target === 'folder', disabled: !IS_TAURI }"
+                :title="IS_TAURI ? '直接写入指定本地文件夹' : '仅在桌面客户端支持'"
               >
-                <input type="radio" value="folder" v-model="exportConfig.target" :disabled="!isTauri" />
-                <span>📁 直接导出至本地文件夹 {{ !isTauri ? '(仅桌面版)' : '' }}</span>
+                <input type="radio" value="folder" v-model="exportConfig.target" :disabled="!IS_TAURI" />
+                <span>📁 直接导出至本地文件夹 {{ !IS_TAURI ? '(仅桌面版)' : '' }}</span>
               </label>
             </div>
           </div>
@@ -1239,6 +1391,8 @@ async function executeBatchExport() {
       :is-open="isPrintModalOpen"
       :items="items"
       :selected-ids="selectedIds"
+      :initial-scope="printModalInitialScope"
+      :settings-revision="printSettingsRevision"
       @close="isPrintModalOpen = false"
     />
   </main>
