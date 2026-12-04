@@ -11,6 +11,8 @@
     "fs:default",
     "fs:allow-write-file",
     "fs:allow-read-text-file",
-    "fs:allow-mkdir"
+    "fs:allow-mkdir",
+    "updater:default",
+    "process:default"
   ]
 }

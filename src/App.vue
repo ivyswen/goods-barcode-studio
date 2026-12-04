@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { computed, ref, reactive, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
+import { computed, ref, shallowRef, reactive, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { writeFile, readTextFile, mkdir } from "@tauri-apps/plugin-fs";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import "./styles.css";
 import PrintModal from "./components/PrintModal.vue";
+import UpdateModal from "./components/UpdateModal.vue";
 import { IS_TAURI } from "./utils/PlatformConstants";
+import {
+  checkForAppUpdate,
+  setSkippedUpdateVersion,
+  type UpdateCheckResult,
+} from "./utils/updater";
 import {
   type BarcodeFormat,
   type TwelveDigitMode,
@@ -101,6 +107,13 @@ const isPrintModalOpen = ref<boolean>(false);
 const printModalInitialScope = ref<"all" | "selected">("all");
 const printSettingsRevision = ref<number>(0);
 
+// 自动更新状态
+const isUpdateModalOpen = ref<boolean>(false);
+const isCheckingUpdate = ref<boolean>(false);
+const updateCheckError = ref<string>("");
+const availableUpdateResult = shallowRef<UpdateCheckResult | null>(null);
+let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
 // 导出进度状态
 const isExporting = ref<boolean>(false);
 const exportProgress = reactive({
@@ -193,12 +206,58 @@ onMounted(async () => {
     } catch (e) {
       console.warn("Tauri 窗口显示异常:", e);
     }
+
+    // 启动后延迟静默检查 GitHub Releases 更新
+    startupUpdateTimer = setTimeout(() => {
+      void runSilentUpdateCheck();
+    }, 1500);
   }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("click", handleWindowClick);
+  if (startupUpdateTimer) {
+    clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
 });
+
+async function runSilentUpdateCheck(): Promise<void> {
+  try {
+    const res = await checkForAppUpdate(false);
+    if (res.status === "available") {
+      availableUpdateResult.value = res;
+    }
+  } catch {
+    // 启动静默检查失败时不打扰用户
+  }
+}
+
+async function openUpdateModalAndCheck(): Promise<void> {
+  showSettingsDropdown.value = false;
+  isUpdateModalOpen.value = true;
+  await triggerManualUpdateCheck();
+}
+
+async function triggerManualUpdateCheck(): Promise<void> {
+  isCheckingUpdate.value = true;
+  updateCheckError.value = "";
+  try {
+    const res = await checkForAppUpdate(true);
+    availableUpdateResult.value = res;
+  } catch (err) {
+    updateCheckError.value = err instanceof Error ? err.message : "连接 GitHub 检查更新失败。";
+  } finally {
+    isCheckingUpdate.value = false;
+  }
+}
+
+function handleSkipUpdateVersion(version: string): void {
+  setSkippedUpdateVersion(version);
+  availableUpdateResult.value = null;
+  isUpdateModalOpen.value = false;
+  setStatus(`已跳过版本 v${version} 的更新提醒。`, "neutral");
+}
 
 async function exportFullBackupConfig(): Promise<void> {
   showSettingsDropdown.value = false;
@@ -831,15 +890,26 @@ async function executeBatchExport(): Promise<void> {
       <div class="topbar-actions">
         <span class="desktop-badge">{{ IS_TAURI ? "桌面专业版" : "浏览器环境" }}</span>
 
+        <button
+          v-if="availableUpdateResult?.status === 'available' && availableUpdateResult.version"
+          class="update-pill-btn"
+          @click="isUpdateModalOpen = true"
+          title="点击查看新版本详情并更新"
+        >
+          🆕 发现新版本 v{{ availableUpdateResult.version }}
+        </button>
+
         <div class="dropdown-wrap">
           <button
             class="button button-secondary"
             @click="showSettingsDropdown = !showSettingsDropdown"
-            title="配置备份与换电脑迁移"
+            title="软件更新与配置备份迁移"
           >
-            <span>⚙️</span> 备份/迁移 ▾
+            <span>⚙️</span> 设置/备份 ▾
           </button>
           <div v-if="showSettingsDropdown" class="dropdown-menu" style="right: 0; left: auto; min-width: 220px;">
+            <button @click="openUpdateModalAndCheck">🔄 检查软件更新 (v{{ APP_VERSION }})</button>
+            <hr />
             <button @click="exportFullBackupConfig">💾 导出配置备份包 (.json)</button>
             <button @click="triggerImportConfig">📂 导入配置备份包 (换电脑)</button>
           </div>
@@ -1394,6 +1464,18 @@ async function executeBatchExport(): Promise<void> {
       :initial-scope="printModalInitialScope"
       :settings-revision="printSettingsRevision"
       @close="isPrintModalOpen = false"
+    />
+
+    <!-- GitHub 自动更新弹窗 -->
+    <UpdateModal
+      :is-open="isUpdateModalOpen"
+      :current-version="APP_VERSION"
+      :checking="isCheckingUpdate"
+      :check-error="updateCheckError"
+      :update-result="availableUpdateResult"
+      @close="isUpdateModalOpen = false"
+      @recheck="triggerManualUpdateCheck"
+      @skip-version="handleSkipUpdateVersion"
     />
   </main>
 </template>

@@ -922,6 +922,115 @@ textarea { flex: 1; min-height: 133px; resize: vertical; padding: 12px; color: #
 .tag-warn { color: #b54e34; }
 .tag-info { color: #476496; }
 
+.update-pill-btn {
+  padding: 6px 12px;
+  border: 1px solid #e7b5a6;
+  border-radius: 20px;
+  background: #fdf2ee;
+  color: #b54e34;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background .15s, border-color .15s;
+}
+
+.update-pill-btn:hover {
+  background: #fbe6df;
+  border-color: #dc5f40;
+}
+
+.update-modal-card {
+  max-width: 540px;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: #4f5049;
+}
+
+.update-version-row code {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #f1ede4;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.update-new-badge {
+  padding: 3px 10px;
+  border-radius: 14px;
+  background: #fdf2ee;
+  border: 1px solid #e7b5a6;
+  color: #b54e34;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.update-state-box {
+  padding: 14px;
+  border-radius: 8px;
+  background: #f7f4ec;
+  border: 1px solid #e4dfd2;
+  font-size: 13px;
+  color: #55534b;
+}
+
+.update-state-ok {
+  background: #eff7f1;
+  border-color: #c2decb;
+  color: #246840;
+}
+
+.update-meta-line {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #777468;
+}
+
+.update-notes-box {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #faf8f2;
+  border: 1px solid #e2ddd0;
+}
+
+.update-notes-box strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: #4f5049;
+}
+
+.update-notes-box pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.6;
+  color: #2d2e29;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.update-fallback-row {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: #777468;
+}
+
+.update-fallback-row a {
+  color: #b54e34;
+  font-weight: 600;
+}
+
 .print-modal-footer {
   display: flex;
   align-items: center;

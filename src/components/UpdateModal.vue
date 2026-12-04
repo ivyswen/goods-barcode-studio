@@ -1,0 +1,195 @@
+<script setup lang="ts">
+import { ref, computed } from "vue";
+import { IS_TAURI } from "../utils/PlatformConstants";
+import { copyTextToClipboard } from "../utils/exporter";
+import {
+  GITHUB_RELEASES_URL,
+  formatByteSize,
+  downloadAndInstallAppUpdate,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
+} from "../utils/updater";
+
+const props = defineProps<{
+  isOpen: boolean;
+  currentVersion: string;
+  checking: boolean;
+  checkError: string;
+  updateResult: UpdateCheckResult | null;
+}>();
+
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "recheck"): void;
+  (e: "skipVersion", version: string): void;
+}>();
+
+const isUpdating = ref<boolean>(false);
+const updateError = ref<string>("");
+const copiedReleaseUrl = ref<boolean>(false);
+const progress = ref<UpdateDownloadProgress>({
+  downloadedBytes: 0,
+  totalBytes: null,
+  percent: null,
+  phase: "started",
+});
+
+const hasAvailableUpdate = computed<boolean>(
+  () => props.updateResult?.status === "available" && props.updateResult.update !== null
+);
+
+const progressLabel = computed<string>(() => {
+  if (progress.value.phase === "installing") {
+    return "下载完成，正在验签并安装更新，即将自动重启…";
+  }
+  const downloaded = formatByteSize(progress.value.downloadedBytes);
+  if (progress.value.totalBytes) {
+    const total = formatByteSize(progress.value.totalBytes);
+    return `正在下载安装包：${downloaded} / ${total} (${progress.value.percent ?? 0}%)`;
+  }
+  return `正在下载安装包：${downloaded}…`;
+});
+
+async function handleInstall(): Promise<void> {
+  const update = props.updateResult?.update;
+  if (!update || isUpdating.value) return;
+
+  isUpdating.value = true;
+  updateError.value = "";
+  progress.value = {
+    downloadedBytes: 0,
+    totalBytes: null,
+    percent: 0,
+    phase: "started",
+  };
+
+  try {
+    await downloadAndInstallAppUpdate(update, (p) => {
+      progress.value = p;
+    });
+  } catch (err) {
+    console.error("自动更新失败:", err);
+    updateError.value = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
+  } finally {
+    isUpdating.value = false;
+  }
+}
+
+function handleSkip(): void {
+  const ver = props.updateResult?.version;
+  if (!ver || isUpdating.value) return;
+  emit("skipVersion", ver);
+}
+
+async function copyReleaseUrl(): Promise<void> {
+  try {
+    await copyTextToClipboard(GITHUB_RELEASES_URL);
+    copiedReleaseUrl.value = true;
+    setTimeout(() => {
+      copiedReleaseUrl.value = false;
+    }, 2000);
+  } catch {
+    // ignore
+  }
+}
+</script>
+
+<template>
+  <div v-if="isOpen" class="modal-overlay" @click.self="!isUpdating && emit('close')">
+    <div class="modal-card update-modal-card">
+      <div class="modal-header">
+        <div>
+          <p class="eyebrow">GITHUB RELEASE AUTO-UPDATER</p>
+          <h3>软件版本与自动更新</h3>
+        </div>
+        <button class="modal-close" :disabled="isUpdating" @click="emit('close')">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="update-version-row">
+          <span>当前版本：<code>v{{ currentVersion }}</code></span>
+          <span v-if="hasAvailableUpdate && updateResult?.version" class="update-new-badge">
+            发现新版本：v{{ updateResult.version }}
+          </span>
+        </div>
+
+        <div v-if="!IS_TAURI" class="print-alert print-alert-warn">
+          浏览器预览模式不支持应用内自动更新，请使用桌面客户端或前往 GitHub Releases 下载安装包。
+        </div>
+
+        <div v-else-if="checking" class="update-state-box">
+          正在连接 GitHub Releases 检查最新版本…
+        </div>
+
+        <div v-else-if="checkError" class="print-alert print-alert-error">
+          <strong>检查更新失败</strong>
+          <p>{{ checkError }}</p>
+        </div>
+
+        <div v-else-if="hasAvailableUpdate && updateResult" class="update-available-box">
+          <p class="update-meta-line" v-if="updateResult.date">
+            发布时间：{{ updateResult.date }}
+          </p>
+          <div class="update-notes-box">
+            <strong>更新日志</strong>
+            <pre>{{ updateResult.body?.trim() || "包含功能优化与问题修复，建议升级到最新版本。" }}</pre>
+          </div>
+        </div>
+
+        <div v-else class="update-state-box update-state-ok">
+          当前已是最新版本（v{{ currentVersion }}）。
+        </div>
+
+        <div v-if="isUpdating" class="export-progress-wrap" style="margin-top: 14px;">
+          <div class="progress-bar-bg">
+            <div class="progress-bar-fill" :style="{ width: `${progress.percent ?? 35}%` }"></div>
+          </div>
+          <div class="progress-info">
+            <span>{{ progressLabel }}</span>
+            <b v-if="progress.percent !== null">{{ progress.percent }}%</b>
+          </div>
+        </div>
+
+        <div v-if="updateError" class="print-alert print-alert-error" style="margin-top: 12px;">
+          <strong>更新安装失败</strong>
+          <p>{{ updateError }}</p>
+        </div>
+
+        <div class="update-fallback-row">
+          <span>手动下载兜底：</span>
+          <a :href="GITHUB_RELEASES_URL" target="_blank" rel="noopener noreferrer">
+            GitHub Releases
+          </a>
+          <button type="button" class="btn-micro" @click="copyReleaseUrl">
+            {{ copiedReleaseUrl ? "已复制链接" : "复制下载地址" }}
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <template v-if="hasAvailableUpdate">
+          <button class="text-button" :disabled="isUpdating" @click="handleSkip" style="margin-right: auto;">
+            跳过此版本
+          </button>
+          <button class="button button-secondary" :disabled="isUpdating" @click="emit('close')">
+            稍后提醒
+          </button>
+          <button class="button button-primary" :disabled="isUpdating" @click="handleInstall">
+            {{ isUpdating ? "正在更新中…" : "立即更新并重启" }}
+          </button>
+        </template>
+        <template v-else>
+          <button
+            v-if="IS_TAURI"
+            class="button button-secondary"
+            :disabled="checking"
+            @click="emit('recheck')"
+          >
+            {{ checking ? "检查中…" : "重新检查" }}
+          </button>
+          <button class="button button-primary" @click="emit('close')">关闭</button>
+        </template>
+      </div>
+    </div>
+  </div>
+</template>
