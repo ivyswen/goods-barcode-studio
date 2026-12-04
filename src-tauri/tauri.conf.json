@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "条码工坊",
+  "productName": "goods-barcode-studio",
   "version": "0.1.4",
   "identifier": "io.github.ivyswen.goodsbarcodestudio",
   "build": {

@@ -110,6 +110,9 @@ export function runCli() {
   const sigFile = files.find((f) => f.endsWith(".exe.sig"));
   if (!sigFile) throw new Error("Missing .exe.sig updater artifact");
   const exeFile = sigFile.slice(0, -4);
+  if (/[^\x20-\x7E]/.test(exeFile)) {
+    throw new Error(`Updater setup filename must be ASCII-only, got: ${exeFile}`);
+  }
   const exePath = path.join(nsisDir, exeFile);
   const sigB64 = fs.readFileSync(path.join(nsisDir, sigFile), "utf8").trim();
 
