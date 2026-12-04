@@ -190,12 +190,14 @@ jobs:
             if (!pubkeyB64) throw new Error("Missing plugins.updater.pubkey in tauri.conf.json");
 
             const pubRawLines = Buffer.from(pubkeyB64, "base64").toString("utf8").trim().split(/\r?\n/);
-            const pubBytes = Buffer.from(pubRawLines[pubRawLines.length - 1].trim(), "base64");
+            if (pubRawLines.length < 2) throw new Error("Invalid updater pubkey format");
+            const pubBytes = Buffer.from(pubRawLines[1].trim(), "base64");
             const pubKeyId = pubBytes.subarray(2, 10);
             const edPubBytes = pubBytes.subarray(10, 42);
 
             const sigRawLines = Buffer.from(sigB64, "base64").toString("utf8").trim().split(/\r?\n/);
-            const sigBytes = Buffer.from(sigRawLines[sigRawLines.length - 1].trim(), "base64");
+            if (sigRawLines.length < 2) throw new Error("Invalid .exe.sig format");
+            const sigBytes = Buffer.from(sigRawLines[1].trim(), "base64");
             const sigAlg = sigBytes.subarray(0, 2).toString("ascii");
             const sigKeyId = sigBytes.subarray(2, 10);
             const edSigBytes = sigBytes.subarray(10, 74);
