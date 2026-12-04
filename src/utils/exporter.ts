@@ -21,6 +21,7 @@ export interface BarcodeExportItem {
   svgWidthPx?: number;
   svgHeightPx?: number;
   barWidthPx?: number;
+  barHeightPx?: number;
   lineColor?: string;
   backgroundColor?: string;
   showText?: boolean;
@@ -30,7 +31,7 @@ export interface ExportFileResult {
   fileName: string;
   folder?: string;
   bytes: Uint8Array;
-  blob: Blob;
+  blob?: Blob;
   mimeType: string;
 }
 
@@ -100,18 +101,26 @@ export function formatFileNameBody(item: { name: string; value: string }, index:
   const cleanName = sanitizeFileName(item.name, "商品");
   const cleanCode = sanitizeFileName(item.value, "条码");
 
+  let body: string;
   switch (pattern) {
     case "index-name-code":
-      return `${indexPrefix}_${cleanName}_${cleanCode}`;
+      body = `${indexPrefix}_${cleanName}_${cleanCode}`;
+      break;
     case "name-code":
-      return `${cleanName}_${cleanCode}`;
+      body = `${cleanName}_${cleanCode}`;
+      break;
     case "code":
-      return cleanCode;
+      body = cleanCode;
+      break;
     case "name":
-      return cleanName;
+      body = cleanName;
+      break;
     default:
-      return `${indexPrefix}_${cleanName}_${cleanCode}`;
+      body = `${indexPrefix}_${cleanName}_${cleanCode}`;
+      break;
   }
+
+  return body.slice(0, 80).replace(/[.\s]+$/g, "") || "barcode";
 }
 
 /**
@@ -312,7 +321,8 @@ export async function convertBarcode(
  */
 export function escapeCsvCell(raw: string, alwaysPrefixTab: boolean = false): string {
   const normalized = (raw ?? "").replace(/\r?\n/g, " ");
-  const safePrefix = alwaysPrefixTab || /^[=+\-@\t\r]/.test(normalized) ? `\t${normalized}` : normalized;
+  const hasFormulaRisk = /^[=+\-@\t\r]/.test(normalized.trimStart());
+  const safePrefix = alwaysPrefixTab || hasFormulaRisk ? `\t${normalized}` : normalized;
   return `"${safePrefix.replace(/"/g, '""')}"`;
 }
 
@@ -386,7 +396,6 @@ export async function buildBatchExportFiles(
         fileName,
         folder,
         bytes: converted.bytes,
-        blob: converted.blob,
         mimeType: converted.mimeType,
       });
 
@@ -412,7 +421,6 @@ export async function buildBatchExportFiles(
     files.push({
       fileName: CSV_MANIFEST_FILENAME,
       bytes: csvBytes,
-      blob: new Blob([csvBytes], { type: "text/csv;charset=utf-8" }),
       mimeType: "text/csv",
     });
   }
@@ -423,7 +431,6 @@ export async function buildBatchExportFiles(
     files.push({
       fileName: JSON_MANIFEST_FILENAME,
       bytes: jsonBytes,
-      blob: new Blob([jsonBytes], { type: "application/json;charset=utf-8" }),
       mimeType: "application/json",
     });
   }

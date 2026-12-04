@@ -12,6 +12,20 @@ export const PAPER_DIMENSIONS: Record<"A4" | "A5", { widthMm: number; heightMm: 
 
 export const MAX_PRINT_LABELS = 2000;
 
+export const PRINT_LIMITS = {
+  widthMm: { min: 5, max: 500, fallback: 50 },
+  heightMm: { min: 5, max: 500, fallback: 30 },
+  paperWidthMm: { min: 50, max: 600, fallback: 210 },
+  paperHeightMm: { min: 50, max: 600, fallback: 297 },
+  pageMarginTopMm: { min: 0, max: 100, fallback: 0 },
+  pageMarginLeftMm: { min: 0, max: 100, fallback: 0 },
+  cols: { min: 1, max: 20, fallback: 1 },
+  rows: { min: 1, max: 30, fallback: 1 },
+  gapHorizontalMm: { min: 0, max: 50, fallback: 0 },
+  gapVerticalMm: { min: 0, max: 50, fallback: 0 },
+  paddingMm: { min: 0, max: 30, fallback: 2 },
+} as const;
+
 export interface LabelPreset {
   id: string;
   name: string;
@@ -206,14 +220,14 @@ export function validateSheetLayout(opts: PrintOptions): SheetLayoutValidation {
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  if (!Number.isFinite(opts.widthMm) || opts.widthMm <= 0) {
-    errors.push("标签宽度必须大于 0 mm。");
+  if (!Number.isFinite(opts.widthMm) || opts.widthMm < PRINT_LIMITS.widthMm.min || opts.widthMm > PRINT_LIMITS.widthMm.max) {
+    errors.push(`标签宽度必须在 ${PRINT_LIMITS.widthMm.min} ~ ${PRINT_LIMITS.widthMm.max} mm 之间。`);
   }
-  if (!Number.isFinite(opts.heightMm) || opts.heightMm <= 0) {
-    errors.push("标签高度必须大于 0 mm。");
+  if (!Number.isFinite(opts.heightMm) || opts.heightMm < PRINT_LIMITS.heightMm.min || opts.heightMm > PRINT_LIMITS.heightMm.max) {
+    errors.push(`标签高度必须在 ${PRINT_LIMITS.heightMm.min} ~ ${PRINT_LIMITS.heightMm.max} mm 之间。`);
   }
-  if (!Number.isFinite(opts.paddingMm) || opts.paddingMm < 0) {
-    errors.push("标签内边距不能为负数。");
+  if (!Number.isFinite(opts.paddingMm) || opts.paddingMm < PRINT_LIMITS.paddingMm.min || opts.paddingMm > PRINT_LIMITS.paddingMm.max) {
+    errors.push(`标签内边距必须在 ${PRINT_LIMITS.paddingMm.min} ~ ${PRINT_LIMITS.paddingMm.max} mm 之间。`);
   } else if (opts.paddingMm * 2 >= opts.widthMm || opts.paddingMm * 2 >= opts.heightMm) {
     errors.push("标签内边距过大，已超出标签自身宽高。");
   }
@@ -230,14 +244,51 @@ export function validateSheetLayout(opts: PrintOptions): SheetLayoutValidation {
 
   const cols = Math.floor(opts.cols);
   const rows = Math.floor(opts.rows);
-  if (!Number.isFinite(opts.cols) || cols < 1 || cols !== opts.cols) {
-    errors.push("拼版列数必须为大于等于 1 的整数。");
+  if (!Number.isFinite(opts.cols) || cols < PRINT_LIMITS.cols.min || cols > PRINT_LIMITS.cols.max || cols !== opts.cols) {
+    errors.push(`拼版列数必须为 ${PRINT_LIMITS.cols.min} ~ ${PRINT_LIMITS.cols.max} 的整数。`);
   }
-  if (!Number.isFinite(opts.rows) || rows < 1 || rows !== opts.rows) {
-    errors.push("拼版行数必须为大于等于 1 的整数。");
+  if (!Number.isFinite(opts.rows) || rows < PRINT_LIMITS.rows.min || rows > PRINT_LIMITS.rows.max || rows !== opts.rows) {
+    errors.push(`拼版行数必须为 ${PRINT_LIMITS.rows.min} ~ ${PRINT_LIMITS.rows.max} 的整数。`);
   }
-  if (!Number.isFinite(opts.paperWidthMm) || opts.paperWidthMm <= 0 || !Number.isFinite(opts.paperHeightMm) || opts.paperHeightMm <= 0) {
-    errors.push("纸张宽度和高度必须大于 0 mm。");
+  if (
+    !Number.isFinite(opts.paperWidthMm) ||
+    opts.paperWidthMm < PRINT_LIMITS.paperWidthMm.min ||
+    opts.paperWidthMm > PRINT_LIMITS.paperWidthMm.max ||
+    !Number.isFinite(opts.paperHeightMm) ||
+    opts.paperHeightMm < PRINT_LIMITS.paperHeightMm.min ||
+    opts.paperHeightMm > PRINT_LIMITS.paperHeightMm.max
+  ) {
+    errors.push(
+      `纸张宽度和高度必须在 ${PRINT_LIMITS.paperWidthMm.min} ~ ${PRINT_LIMITS.paperWidthMm.max} mm 之间。`
+    );
+  }
+  if (
+    !Number.isFinite(opts.gapHorizontalMm) ||
+    opts.gapHorizontalMm < PRINT_LIMITS.gapHorizontalMm.min ||
+    opts.gapHorizontalMm > PRINT_LIMITS.gapHorizontalMm.max
+  ) {
+    errors.push(`水平间隙必须在 ${PRINT_LIMITS.gapHorizontalMm.min} ~ ${PRINT_LIMITS.gapHorizontalMm.max} mm 之间。`);
+  }
+  if (
+    !Number.isFinite(opts.gapVerticalMm) ||
+    opts.gapVerticalMm < PRINT_LIMITS.gapVerticalMm.min ||
+    opts.gapVerticalMm > PRINT_LIMITS.gapVerticalMm.max
+  ) {
+    errors.push(`垂直间隙必须在 ${PRINT_LIMITS.gapVerticalMm.min} ~ ${PRINT_LIMITS.gapVerticalMm.max} mm 之间。`);
+  }
+  if (
+    !Number.isFinite(opts.pageMarginTopMm) ||
+    opts.pageMarginTopMm < PRINT_LIMITS.pageMarginTopMm.min ||
+    opts.pageMarginTopMm > PRINT_LIMITS.pageMarginTopMm.max
+  ) {
+    errors.push(`上边距必须在 ${PRINT_LIMITS.pageMarginTopMm.min} ~ ${PRINT_LIMITS.pageMarginTopMm.max} mm 之间。`);
+  }
+  if (
+    !Number.isFinite(opts.pageMarginLeftMm) ||
+    opts.pageMarginLeftMm < PRINT_LIMITS.pageMarginLeftMm.min ||
+    opts.pageMarginLeftMm > PRINT_LIMITS.pageMarginLeftMm.max
+  ) {
+    errors.push(`左边距必须在 ${PRINT_LIMITS.pageMarginLeftMm.min} ~ ${PRINT_LIMITS.pageMarginLeftMm.max} mm 之间。`);
   }
 
   const safeCols = Math.max(1, cols || 1);
@@ -371,8 +422,8 @@ export function checkLabelScannability(
  * 动态生成针对系统打印的 CSS 规则（全部数值经过有限值与范围约束）
  */
 export function generatePrintStyle(opts: PrintOptions): string {
-  const widthMm = clampFinite(opts.widthMm, 50, 5, 500);
-  const heightMm = clampFinite(opts.heightMm, 30, 5, 500);
+  const widthMm = clampFinite(opts.widthMm, PRINT_LIMITS.widthMm.fallback, PRINT_LIMITS.widthMm.min, PRINT_LIMITS.widthMm.max);
+  const heightMm = clampFinite(opts.heightMm, PRINT_LIMITS.heightMm.fallback, PRINT_LIMITS.heightMm.min, PRINT_LIMITS.heightMm.max);
 
   if (opts.category === "roll") {
     return `
@@ -403,14 +454,14 @@ export function generatePrintStyle(opts: PrintOptions): string {
     `;
   }
 
-  const paperWidthMm = clampFinite(opts.paperWidthMm, 210, 50, 600);
-  const paperHeightMm = clampFinite(opts.paperHeightMm, 297, 50, 600);
-  const marginTopMm = clampFinite(opts.pageMarginTopMm, 0, 0, 100);
-  const marginLeftMm = clampFinite(opts.pageMarginLeftMm, 0, 0, 100);
-  const cols = Math.floor(clampFinite(opts.cols, 1, 1, 20));
-  const rows = Math.floor(clampFinite(opts.rows, 1, 1, 30));
-  const gapHorizontalMm = clampFinite(opts.gapHorizontalMm, 0, 0, 50);
-  const gapVerticalMm = clampFinite(opts.gapVerticalMm, 0, 0, 50);
+  const paperWidthMm = clampFinite(opts.paperWidthMm, PRINT_LIMITS.paperWidthMm.fallback, PRINT_LIMITS.paperWidthMm.min, PRINT_LIMITS.paperWidthMm.max);
+  const paperHeightMm = clampFinite(opts.paperHeightMm, PRINT_LIMITS.paperHeightMm.fallback, PRINT_LIMITS.paperHeightMm.min, PRINT_LIMITS.paperHeightMm.max);
+  const marginTopMm = clampFinite(opts.pageMarginTopMm, PRINT_LIMITS.pageMarginTopMm.fallback, PRINT_LIMITS.pageMarginTopMm.min, PRINT_LIMITS.pageMarginTopMm.max);
+  const marginLeftMm = clampFinite(opts.pageMarginLeftMm, PRINT_LIMITS.pageMarginLeftMm.fallback, PRINT_LIMITS.pageMarginLeftMm.min, PRINT_LIMITS.pageMarginLeftMm.max);
+  const cols = Math.floor(clampFinite(opts.cols, PRINT_LIMITS.cols.fallback, PRINT_LIMITS.cols.min, PRINT_LIMITS.cols.max));
+  const rows = Math.floor(clampFinite(opts.rows, PRINT_LIMITS.rows.fallback, PRINT_LIMITS.rows.min, PRINT_LIMITS.rows.max));
+  const gapHorizontalMm = clampFinite(opts.gapHorizontalMm, PRINT_LIMITS.gapHorizontalMm.fallback, PRINT_LIMITS.gapHorizontalMm.min, PRINT_LIMITS.gapHorizontalMm.max);
+  const gapVerticalMm = clampFinite(opts.gapVerticalMm, PRINT_LIMITS.gapVerticalMm.fallback, PRINT_LIMITS.gapVerticalMm.min, PRINT_LIMITS.gapVerticalMm.max);
 
   return `
     @page {

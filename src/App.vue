@@ -29,17 +29,24 @@ import {
   APP_VERSION,
   DEFAULT_UI_SETTINGS,
   sanitizeUiSettings,
+  sanitizePrintSettings,
   parseAndValidateBackup,
 } from "./utils/backup";
 import {
+  CSV_MANIFEST_FILENAME,
+  JSON_MANIFEST_FILENAME,
   type ExportFormat,
   type SingleExportFormat,
   type ImageScale,
   type NamingPattern,
   type ExportTarget,
+  type ManifestEntry,
   formatFileNameBody,
+  resolveUniqueBaseName,
   convertBarcode,
   buildBatchExportFiles,
+  generateCsvManifest,
+  generateJsonManifest,
   triggerBrowserDownload,
   copyImageToClipboard,
   copyTextToClipboard,
@@ -63,6 +70,7 @@ const barHeight = ref<number>(DEFAULT_UI_SETTINGS.barHeight);
 const lineColor = ref<string>(DEFAULT_UI_SETTINGS.lineColor);
 const backgroundColor = ref<string>(DEFAULT_UI_SETTINGS.backgroundColor);
 const showText = ref<boolean>(DEFAULT_UI_SETTINGS.showText);
+const autoCheckUpdate = ref<boolean>(DEFAULT_UI_SETTINGS.autoCheckUpdate);
 const batchText = ref<string>("");
 
 // 列表与选择状态
@@ -83,6 +91,8 @@ interface TwelveDigitPromptState {
   sampleCodes: string[];
   upcValidSample?: boolean;
   ean13PreviewSample?: string;
+  upcValidCount?: number;
+  upcInvalidCount?: number;
   count: number;
   pendingRows?: ParsedRow[];
   extraColumnLines?: number[];
@@ -113,6 +123,7 @@ const isCheckingUpdate = ref<boolean>(false);
 const updateCheckError = ref<string>("");
 const availableUpdateResult = shallowRef<UpdateCheckResult | null>(null);
 let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+let updateCheckSeq = 0;
 
 // 导出进度状态
 const isExporting = ref<boolean>(false);
@@ -141,6 +152,7 @@ function loadSavedUiSettings(): void {
     lineColor.value = sanitized.lineColor;
     backgroundColor.value = sanitized.backgroundColor;
     showText.value = sanitized.showText;
+    autoCheckUpdate.value = sanitized.autoCheckUpdate;
     productName.value = sanitized.productName;
     barcodeValue.value = sanitized.barcodeValue;
     Object.assign(exportConfig, sanitized.exportConfig);
@@ -162,6 +174,7 @@ function saveUiSettings(): void {
       lineColor: lineColor.value,
       backgroundColor: backgroundColor.value,
       showText: showText.value,
+      autoCheckUpdate: autoCheckUpdate.value,
       productName: productName.value,
       barcodeValue: barcodeValue.value,
       exportConfig: { ...exportConfig },
@@ -173,7 +186,7 @@ function saveUiSettings(): void {
 }
 
 watch(
-  [selectedFormat, twelveDigitMode, barWidth, barHeight, lineColor, backgroundColor, showText, productName, barcodeValue, exportConfig],
+  [selectedFormat, twelveDigitMode, barWidth, barHeight, lineColor, backgroundColor, showText, autoCheckUpdate, productName, barcodeValue, exportConfig],
   () => {
     saveUiSettings();
   },
@@ -207,10 +220,12 @@ onMounted(async () => {
       console.warn("Tauri 窗口显示异常:", e);
     }
 
-    // 启动后延迟静默检查 GitHub Releases 更新
-    startupUpdateTimer = setTimeout(() => {
-      void runSilentUpdateCheck();
-    }, 1500);
+    // 仅在用户允许自动检查更新时，启动后延迟静默检查 GitHub Releases
+    if (autoCheckUpdate.value) {
+      startupUpdateTimer = setTimeout(() => {
+        void runSilentUpdateCheck();
+      }, 1500);
+    }
   }
 });
 
@@ -223,9 +238,10 @@ onBeforeUnmount(() => {
 });
 
 async function runSilentUpdateCheck(): Promise<void> {
+  const seq = ++updateCheckSeq;
   try {
     const res = await checkForAppUpdate(false);
-    if (res.status === "available") {
+    if (seq === updateCheckSeq && res.status === "available") {
       availableUpdateResult.value = res;
     }
   } catch {
@@ -240,15 +256,22 @@ async function openUpdateModalAndCheck(): Promise<void> {
 }
 
 async function triggerManualUpdateCheck(): Promise<void> {
+  const seq = ++updateCheckSeq;
   isCheckingUpdate.value = true;
   updateCheckError.value = "";
   try {
     const res = await checkForAppUpdate(true);
-    availableUpdateResult.value = res;
+    if (seq === updateCheckSeq) {
+      availableUpdateResult.value = res;
+    }
   } catch (err) {
-    updateCheckError.value = err instanceof Error ? err.message : "连接 GitHub 检查更新失败。";
+    if (seq === updateCheckSeq) {
+      updateCheckError.value = err instanceof Error ? err.message : "连接 GitHub 检查更新失败。";
+    }
   } finally {
-    isCheckingUpdate.value = false;
+    if (seq === updateCheckSeq) {
+      isCheckingUpdate.value = false;
+    }
   }
 }
 
@@ -283,7 +306,7 @@ async function exportFullBackupConfig(): Promise<void> {
       version: APP_VERSION,
       exportedAt: new Date().toISOString(),
       uiSettings: sanitizeUiSettings(savedUi),
-      printSettings: savedPrint,
+      printSettings: sanitizePrintSettings(savedPrint),
     };
 
     const jsonStr = JSON.stringify(backupData, null, 2);
@@ -321,7 +344,14 @@ function applyBackupJson(jsonText: string): void {
       printSettingsRevision.value += 1;
     }
 
-    setStatus("已通过校验并成功导入配置！生成参数、导出偏好与打印模板已同步更新。", "success");
+    if (validated.adjustedCount > 0) {
+      setStatus(
+        `已导入配置！其中 ${validated.adjustedCount} 项不兼容或超界字段已自动修正为安全默认值。`,
+        "success"
+      );
+    } else {
+      setStatus("已通过校验并成功导入配置！生成参数、导出偏好与打印模板已同步更新。", "success");
+    }
   } catch (err) {
     console.error("导入配置失败:", err);
     setStatus(err instanceof Error ? `导入失败：${err.message}` : "导入失败：所选文件不是有效的条码工坊备份配置。", "error");
@@ -439,6 +469,7 @@ function createItem(
     svgWidthPx: built.svgWidthPx,
     svgHeightPx: built.svgHeightPx,
     barWidthPx: params.barWidth,
+    barHeightPx: params.barHeight,
     lineColor: params.lineColor,
     backgroundColor: params.backgroundColor,
     showText: params.showText,
@@ -457,6 +488,7 @@ function applyStyleToActiveItem(): void {
     cur.svgWidthPx = built.svgWidthPx;
     cur.svgHeightPx = built.svgHeightPx;
     cur.barWidthPx = params.barWidth;
+    cur.barHeightPx = params.barHeight;
     cur.lineColor = params.lineColor;
     cur.backgroundColor = params.backgroundColor;
     cur.showText = params.showText;
@@ -515,7 +547,7 @@ function generateSingle(): void {
 async function executeBatchGeneration(
   rows: ParsedRow[],
   extraColumnLines: number[],
-  twelveDigitPreference?: "UPC" | "EAN13"
+  twelveDigitPreference?: "UPC" | "EAN13" | "SMART"
 ): Promise<void> {
   busy.value = true;
   batchErrors.value = [];
@@ -530,7 +562,16 @@ async function executeBatchGeneration(
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       try {
-        created.push(createItem(row.name, row.value, twelveDigitPreference));
+        let rowPref: "UPC" | "EAN13" | undefined;
+        if (twelveDigitPreference === "SMART") {
+          const det = detectAutoFormat(row.value);
+          if (det.status === "ambiguous_12") {
+            rowPref = det.upcValid ? "UPC" : "EAN13";
+          }
+        } else {
+          rowPref = twelveDigitPreference;
+        }
+        created.push(createItem(row.name, row.value, rowPref));
       } catch (error) {
         errors.push(`第 ${row.line} 行（${row.name}）：${error instanceof Error ? error.message : "生成失败"}`);
       }
@@ -584,12 +625,16 @@ async function generateBatch(): Promise<void> {
     }
 
     if (ambiguousSamples.length > 0 && twelveDigitMode.value === "ask") {
+      const upcValidCount = ambiguousSamples.filter((s) => s.upcValid).length;
+      const upcInvalidCount = ambiguousSamples.length - upcValidCount;
       rememberTwelveDigitChoice.value = false;
       pendingTwelveDigitPrompt.value = {
         mode: "batch",
         sampleCodes: ambiguousSamples.slice(0, 3).map((s) => s.compact),
         upcValidSample: ambiguousSamples[0].upcValid,
         ean13PreviewSample: ambiguousSamples[0].ean13Preview,
+        upcValidCount,
+        upcInvalidCount,
         count: ambiguousSamples.length,
         pendingRows: parsed.rows,
         extraColumnLines: parsed.extraColumnLines,
@@ -608,17 +653,17 @@ async function generateBatch(): Promise<void> {
   await executeBatchGeneration(parsed.rows, parsed.extraColumnLines);
 }
 
-async function resolveTwelveDigitPrompt(choice: "UPC" | "EAN13"): Promise<void> {
+async function resolveTwelveDigitPrompt(choice: "UPC" | "EAN13" | "SMART"): Promise<void> {
   const prompt = pendingTwelveDigitPrompt.value;
   pendingTwelveDigitPrompt.value = null;
   if (!prompt) return;
 
-  if (rememberTwelveDigitChoice.value) {
+  if (rememberTwelveDigitChoice.value && (choice === "UPC" || choice === "EAN13")) {
     twelveDigitMode.value = choice;
   }
 
   if (prompt.mode === "single") {
-    executeSingleGeneration(choice);
+    executeSingleGeneration(choice === "SMART" ? "UPC" : choice);
   } else if (prompt.pendingRows) {
     await executeBatchGeneration(prompt.pendingRows, prompt.extraColumnLines ?? [], choice);
   }
@@ -772,27 +817,9 @@ async function executeBatchExport(): Promise<void> {
   exportProgress.current = 0;
   exportProgress.total = targetList.length;
   exportProgress.percent = 0;
-  exportProgress.message = "正在初始化导出任务...";
+  exportProgress.message = "正在准备导出目标...";
 
   try {
-    const built = await buildBatchExportFiles(targetList, {
-      format: exportConfig.format,
-      scale: exportConfig.scale,
-      namingPattern: exportConfig.namingPattern,
-      includeCsv: exportConfig.includeCsv,
-      includeJson: exportConfig.includeJson,
-      backgroundColor: backgroundColor.value,
-      onProgress: (current, total, message) => {
-        exportProgress.current = current;
-        exportProgress.total = total;
-        exportProgress.percent = Math.round((current / Math.max(1, total)) * 85);
-        exportProgress.message = message;
-      },
-    });
-
-    const renameNote =
-      built.renamedCount > 0 ? `（${built.renamedCount} 个重名项已自动添加序号防覆盖）` : "";
-
     if (exportConfig.target === "folder" && IS_TAURI) {
       exportProgress.message = "正在选择目标保存文件夹...";
       const selectedDir = await open({
@@ -802,33 +829,141 @@ async function executeBatchExport(): Promise<void> {
       });
 
       if (!selectedDir || typeof selectedDir !== "string") {
-        isExporting.value = false;
         return;
       }
 
-      exportProgress.message = "正在创建目录并写入本地文件...";
       const cleanDir = selectedDir.replace(/[\\/]+$/, "");
+      const isBoth = exportConfig.format === "both";
+      const formatsToExport: SingleExportFormat[] = isBoth
+        ? ["svg", "png"]
+        : [exportConfig.format as SingleExportFormat];
+      const extensions = formatsToExport.map((fmt) => (fmt === "jpeg" ? "jpg" : fmt));
+      const folders = isBoth ? ["svg", "png"] : [undefined];
+      const usedKeys = new Set<string>();
+      const manifestEntries: ManifestEntry[] = [];
       const createdSubDirs = new Set<string>();
+      let renamedCount = 0;
 
-      for (let i = 0; i < built.files.length; i++) {
-        const file = built.files[i];
-        exportProgress.message = `正在保存本地文件 (${i + 1}/${built.files.length})：${file.fileName}...`;
-        exportProgress.percent = 85 + Math.round(((i + 1) / Math.max(1, built.files.length)) * 15);
+      const totalFilesExpected =
+        targetList.length * formatsToExport.length +
+        (exportConfig.includeCsv ? 1 : 0) +
+        (exportConfig.includeJson ? 1 : 0);
+      let writtenFiles = 0;
 
-        if (file.folder) {
-          const subDirPath = `${cleanDir}/${file.folder}`;
-          if (!createdSubDirs.has(subDirPath)) {
-            await mkdir(subDirPath, { recursive: true });
-            createdSubDirs.add(subDirPath);
+      for (let i = 0; i < targetList.length; i++) {
+        const item = targetList[i];
+        const desiredBody = formatFileNameBody(item, i, exportConfig.namingPattern);
+        const { baseName, renamed } = resolveUniqueBaseName(desiredBody, extensions, usedKeys, folders);
+        if (renamed) renamedCount += 1;
+
+        for (let fIdx = 0; fIdx < formatsToExport.length; fIdx++) {
+          const fmt = formatsToExport[fIdx];
+          const converted = await convertBarcode(item, fmt, exportConfig.scale, backgroundColor.value);
+          const fileName = `${baseName}.${converted.extension}`;
+          const folder = folders[fIdx];
+
+          exportProgress.current = i + 1;
+          exportProgress.percent = Math.round(((writtenFiles + 1) / Math.max(1, totalFilesExpected)) * 100);
+          exportProgress.message = `正在转换并写入 (${writtenFiles + 1}/${totalFilesExpected})：${fileName}...`;
+
+          try {
+            if (folder) {
+              const subDirPath = `${cleanDir}/${folder}`;
+              if (!createdSubDirs.has(subDirPath)) {
+                await mkdir(subDirPath, { recursive: true });
+                createdSubDirs.add(subDirPath);
+              }
+              await writeFile(`${subDirPath}/${fileName}`, converted.bytes);
+            } else {
+              await writeFile(`${cleanDir}/${fileName}`, converted.bytes);
+            }
+          } catch (writeErr) {
+            const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
+            throw new Error(
+              `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${fileName}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
+            );
           }
-          await writeFile(`${subDirPath}/${file.fileName}`, file.bytes);
-        } else {
-          await writeFile(`${cleanDir}/${file.fileName}`, file.bytes);
+
+          writtenFiles += 1;
+          if (fIdx === 0) {
+            manifestEntries.push({
+              index: i + 1,
+              name: item.name,
+              value: item.value,
+              format: item.format,
+              fileName: isBoth ? `svg/${fileName}` : fileName,
+            });
+          }
+        }
+
+        if (i > 0 && i % 15 === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
         }
       }
 
+      if (exportConfig.includeCsv) {
+        exportProgress.message = `正在写入清单 (${writtenFiles + 1}/${totalFilesExpected})：${CSV_MANIFEST_FILENAME}...`;
+        exportProgress.percent = Math.round(((writtenFiles + 1) / Math.max(1, totalFilesExpected)) * 100);
+        try {
+          await writeFile(`${cleanDir}/${CSV_MANIFEST_FILENAME}`, generateCsvManifest(manifestEntries));
+          writtenFiles += 1;
+        } catch (writeErr) {
+          const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
+          throw new Error(
+            `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${CSV_MANIFEST_FILENAME}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
+          );
+        }
+      }
+
+      if (exportConfig.includeJson) {
+        exportProgress.message = `正在写入清单 (${writtenFiles + 1}/${totalFilesExpected})：${JSON_MANIFEST_FILENAME}...`;
+        exportProgress.percent = 100;
+        try {
+          await writeFile(`${cleanDir}/${JSON_MANIFEST_FILENAME}`, generateJsonManifest(manifestEntries));
+          writtenFiles += 1;
+        } catch (writeErr) {
+          const detail = writeErr instanceof Error ? writeErr.message : "写入失败";
+          throw new Error(
+            `已在第 ${writtenFiles + 1}/${totalFilesExpected} 个文件（${JSON_MANIFEST_FILENAME}）处写入中断（前 ${writtenFiles} 个文件已写入目标目录）：${detail}`
+          );
+        }
+      }
+
+      const renameNote =
+        renamedCount > 0 ? `（${renamedCount} 个重名项已自动添加序号防覆盖）` : "";
       setStatus(`批量导出成功！已将 ${targetList.length} 个条码保存至文件夹：${selectedDir}${renameNote}`, "success");
     } else {
+      const zipFileName = `商品条码_${exportConfig.format.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.zip`;
+      let savePath: string | null = null;
+      if (IS_TAURI) {
+        exportProgress.message = "正在选择 ZIP 保存位置...";
+        savePath = await save({
+          defaultPath: zipFileName,
+          filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
+        });
+        if (!savePath) {
+          return;
+        }
+      }
+
+      const built = await buildBatchExportFiles(targetList, {
+        format: exportConfig.format,
+        scale: exportConfig.scale,
+        namingPattern: exportConfig.namingPattern,
+        includeCsv: exportConfig.includeCsv,
+        includeJson: exportConfig.includeJson,
+        backgroundColor: backgroundColor.value,
+        onProgress: (current, total, message) => {
+          exportProgress.current = current;
+          exportProgress.total = total;
+          exportProgress.percent = Math.round((current / Math.max(1, total)) * 85);
+          exportProgress.message = message;
+        },
+      });
+
+      const renameNote =
+        built.renamedCount > 0 ? `（${built.renamedCount} 个重名项已自动添加序号防覆盖）` : "";
+
       exportProgress.message = "正在打包生成 ZIP 压缩文件...";
       const { default: JSZip } = await import("jszip");
       const archive = new JSZip();
@@ -849,17 +984,7 @@ async function executeBatchExport(): Promise<void> {
         }
       );
 
-      const zipFileName = `商品条码_${exportConfig.format.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.zip`;
-
-      if (IS_TAURI) {
-        const savePath = await save({
-          defaultPath: zipFileName,
-          filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
-        });
-        if (!savePath) {
-          isExporting.value = false;
-          return;
-        }
+      if (IS_TAURI && savePath) {
         await writeFile(savePath, zipBytes);
         setStatus(`已成功导出 ${targetList.length} 个条形码的 ZIP 压缩包！${renameNote}`, "success");
       } else {
@@ -907,8 +1032,11 @@ async function executeBatchExport(): Promise<void> {
           >
             <span>⚙️</span> 设置/备份 ▾
           </button>
-          <div v-if="showSettingsDropdown" class="dropdown-menu" style="right: 0; left: auto; min-width: 220px;">
+          <div v-if="showSettingsDropdown" class="dropdown-menu" style="right: 0; left: auto; min-width: 240px;">
             <button @click="openUpdateModalAndCheck">🔄 检查软件更新 (v{{ APP_VERSION }})</button>
+            <button v-if="IS_TAURI" @click="autoCheckUpdate = !autoCheckUpdate">
+              {{ autoCheckUpdate ? "🔔 启动时自动检查更新：已开启" : "🔕 启动时自动检查更新：已关闭" }}
+            </button>
             <hr />
             <button @click="exportFullBackupConfig">💾 导出配置备份包 (.json)</button>
             <button @click="triggerImportConfig">📂 导入配置备份包 (换电脑)</button>
@@ -1250,25 +1378,39 @@ async function executeBatchExport(): Promise<void> {
             </template>
             <template v-else>
               批量数据中包含 {{ pendingTwelveDigitPrompt.count }} 条 12 位纯数字（如
-              <code>{{ pendingTwelveDigitPrompt.sampleCodes.join("、") }}</code>），请选择在智能识别模式下如何处理：
+              <code>{{ pendingTwelveDigitPrompt.sampleCodes.join("、") }}</code>），其中
+              <strong>{{ pendingTwelveDigitPrompt.upcValidCount ?? 0 }}</strong> 条末位符合 UPC-A 校验、
+              <strong>{{ pendingTwelveDigitPrompt.upcInvalidCount ?? 0 }}</strong> 条不符合 UPC-A 校验（更可能为 EAN-13 本体）：
             </template>
           </p>
 
           <div class="disambiguate-options">
+            <button
+              v-if="pendingTwelveDigitPrompt.mode === 'batch' && (pendingTwelveDigitPrompt.upcValidCount ?? 0) > 0 && (pendingTwelveDigitPrompt.upcInvalidCount ?? 0) > 0"
+              type="button"
+              class="disambiguate-choice"
+              @click="resolveTwelveDigitPrompt('SMART')"
+            >
+              <strong>智能分流（推荐 · 按末位校验自动区分）</strong>
+              <span>校验符合 UPC-A 的 {{ pendingTwelveDigitPrompt.upcValidCount }} 条保持 12 位 UPC-A，其余 {{ pendingTwelveDigitPrompt.upcInvalidCount }} 条按 EAN-13 自动补齐第 13 位校验码</span>
+            </button>
+
             <button type="button" class="disambiguate-choice" @click="resolveTwelveDigitPrompt('UPC')">
-              <strong>UPC-A（12 位完整商品条码）</strong>
+              <strong>{{ pendingTwelveDigitPrompt.mode === 'batch' ? '全部按 UPC-A（12 位完整商品条码）' : 'UPC-A（12 位完整商品条码）' }}</strong>
               <span>保持 12 位长度，直接校验第 12 位校验码</span>
               <small :class="pendingTwelveDigitPrompt.upcValidSample ? 'tag-valid' : 'tag-warn'">
                 {{
-                  pendingTwelveDigitPrompt.upcValidSample
-                    ? `示例末位校验通过（${pendingTwelveDigitPrompt.sampleCodes[0]}）`
-                    : `示例末位不符合 UPC-A 校验（若为 EAN-13 本体请选下方）`
+                  pendingTwelveDigitPrompt.mode === "batch"
+                    ? `共 ${pendingTwelveDigitPrompt.upcValidCount ?? 0}/${pendingTwelveDigitPrompt.count} 条符合 UPC-A 校验`
+                    : pendingTwelveDigitPrompt.upcValidSample
+                      ? `示例末位校验通过（${pendingTwelveDigitPrompt.sampleCodes[0]}）`
+                      : `示例末位不符合 UPC-A 校验（若为 EAN-13 本体请选下方）`
                 }}
               </small>
             </button>
 
             <button type="button" class="disambiguate-choice" @click="resolveTwelveDigitPrompt('EAN13')">
-              <strong>EAN-13（12 位本体 · 自动补第 13 位校验码）</strong>
+              <strong>{{ pendingTwelveDigitPrompt.mode === 'batch' ? '全部按 EAN-13（12 位本体 · 自动补第 13 位校验码）' : 'EAN-13（12 位本体 · 自动补第 13 位校验码）' }}</strong>
               <span>按 GS1 EAN-13 前 12 位数据计算并补齐第 13 位校验位</span>
               <small class="tag-info">
                 示例补全结果 → {{ pendingTwelveDigitPrompt.ean13PreviewSample }}
@@ -1341,7 +1483,7 @@ async function executeBatchExport(): Promise<void> {
                 <div class="format-tag">JPG</div>
                 <div class="format-info">
                   <strong>标准图片 (.jpg)</strong>
-                  <span>纯白底色 · 兼容所有通用图片查看器</span>
+                  <span>通用压缩位图 · 兼容所有通用图片查看器</span>
                 </div>
               </label>
 
@@ -1473,9 +1615,11 @@ async function executeBatchExport(): Promise<void> {
       :checking="isCheckingUpdate"
       :check-error="updateCheckError"
       :update-result="availableUpdateResult"
+      :auto-check-update="autoCheckUpdate"
       @close="isUpdateModalOpen = false"
       @recheck="triggerManualUpdateCheck"
       @skip-version="handleSkipUpdateVersion"
+      @toggle-auto-check="autoCheckUpdate = $event"
     />
   </main>
 </template>

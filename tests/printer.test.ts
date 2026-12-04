@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   LABEL_PRESETS,
   PAPER_DIMENSIONS,
+  PRINT_LIMITS,
   checkLabelScannability,
   generatePrintStyle,
   paginatePrintItems,
@@ -44,11 +45,29 @@ describe("sheet presets and layout validation", () => {
     expect(validation.requiredWidthMm).toBeCloseTo(209.9, 1);
   });
 
-  it("validates all built-in sheet presets including A5", () => {
+  it("validates all built-in sheet presets against independent ISO paper dimensions", () => {
+    const isoBounds: Record<"A4" | "A5", { w: number; h: number }> = {
+      A4: { w: 210, h: 297 },
+      A5: { w: 148, h: 210 },
+    };
     for (const preset of LABEL_PRESETS.filter((p) => p.category === "sheet")) {
-      const validation = validateSheetLayout(makeSheetOptions(preset.id));
+      const opts = makeSheetOptions(preset.id);
+      const expectedPaper = isoBounds[opts.sheetType as "A4" | "A5"];
+      expect(opts.paperWidthMm).toBe(expectedPaper.w);
+      expect(opts.paperHeightMm).toBe(expectedPaper.h);
+      const validation = validateSheetLayout(opts);
       expect(validation.valid).toBe(true);
     }
+  });
+
+  it("rejects sheet layouts exceeding PRINT_LIMITS so validation matches CSS generation", () => {
+    const opts = makeSheetOptions("a4-24-3x8");
+    opts.paperWidthMm = 500;
+    opts.widthMm = 10;
+    opts.cols = PRINT_LIMITS.cols.max + 5;
+    const validation = validateSheetLayout(opts);
+    expect(validation.valid).toBe(false);
+    expect(validation.errors.some((e) => e.includes("拼版列数"))).toBe(true);
   });
 
   it("rejects sheet layouts that exceed paper dimensions", () => {

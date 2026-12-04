@@ -16,16 +16,19 @@ const props = defineProps<{
   checking: boolean;
   checkError: string;
   updateResult: UpdateCheckResult | null;
+  autoCheckUpdate: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "recheck"): void;
   (e: "skipVersion", version: string): void;
+  (e: "toggleAutoCheck", enabled: boolean): void;
 }>();
 
 const isUpdating = ref<boolean>(false);
 const updateError = ref<string>("");
+const updateNotice = ref<string>("");
 const copiedReleaseUrl = ref<boolean>(false);
 const progress = ref<UpdateDownloadProgress>({
   downloadedBytes: 0,
@@ -56,6 +59,7 @@ async function handleInstall(): Promise<void> {
 
   isUpdating.value = true;
   updateError.value = "";
+  updateNotice.value = "";
   progress.value = {
     downloadedBytes: 0,
     totalBytes: null,
@@ -64,9 +68,12 @@ async function handleInstall(): Promise<void> {
   };
 
   try {
-    await downloadAndInstallAppUpdate(update, (p) => {
+    const result = await downloadAndInstallAppUpdate(update, (p) => {
       progress.value = p;
     });
+    if (!result.relaunched && result.warning) {
+      updateNotice.value = result.warning;
+    }
   } catch (err) {
     console.error("自动更新失败:", err);
     updateError.value = err instanceof Error ? err.message : "下载或安装更新失败，请尝试手动前往 GitHub 下载。";
@@ -150,13 +157,27 @@ async function copyReleaseUrl(): Promise<void> {
           </div>
         </div>
 
+        <div v-if="updateNotice" class="update-state-box update-state-ok" style="margin-top: 12px;">
+          <strong>安装完成</strong>
+          <p>{{ updateNotice }}</p>
+        </div>
+
         <div v-if="updateError" class="print-alert print-alert-error" style="margin-top: 12px;">
           <strong>更新安装失败</strong>
           <p>{{ updateError }}</p>
         </div>
 
+        <label v-if="IS_TAURI" class="checkbox-label" style="margin-top: 12px;">
+          <input
+            type="checkbox"
+            :checked="props.autoCheckUpdate"
+            @change="emit('toggleAutoCheck', ($event.target as HTMLInputElement).checked)"
+          />
+          <span>启动桌面应用时自动联网检查 GitHub 更新（可在内网/离线环境关闭）</span>
+        </label>
+
         <div class="update-fallback-row">
-          <span>手动下载兜底：</span>
+          <span>手动下载兜底（请下载带签名的 <code>*-setup.exe</code>）：</span>
           <a :href="GITHUB_RELEASES_URL" target="_blank" rel="noopener noreferrer">
             GitHub Releases
           </a>

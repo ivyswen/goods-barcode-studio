@@ -1,6 +1,6 @@
 [package]
 name = "goods-barcode-studio"
-version = "0.1.2"
+version = "0.1.3"
 description = "本地优先的商品条形码生成、导出与标签打印桌面应用"
 authors = ["ivyswen"]
 edition = "2021"

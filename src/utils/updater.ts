@@ -24,6 +24,32 @@ export interface UpdateDownloadProgress {
   phase: "started" | "downloading" | "installing";
 }
 
+export interface UpdateInstallResult {
+  relaunched: boolean;
+  warning?: string;
+}
+
+export const UPDATE_CHECK_TIMEOUT_MS = 15000;
+
+export function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * 判断发现的新版本是否应向用户提示
  */
@@ -74,12 +100,19 @@ export function clearSkippedUpdateVersion(): void {
 /**
  * 检查 GitHub Releases 最新版本
  */
-export async function checkForAppUpdate(includeSkipped: boolean = false): Promise<UpdateCheckResult> {
+export async function checkForAppUpdate(
+  includeSkipped: boolean = false,
+  timeoutMs: number = UPDATE_CHECK_TIMEOUT_MS
+): Promise<UpdateCheckResult> {
   if (!IS_TAURI) {
     return { status: "unsupported", update: null };
   }
 
-  const update = await check();
+  const update = await withTimeout(
+    check(),
+    timeoutMs,
+    "检查更新超时，请检查网络连接或稍后重试。"
+  );
   if (!update) {
     return { status: "up-to-date", update: null };
   }
@@ -112,7 +145,7 @@ export async function checkForAppUpdate(includeSkipped: boolean = false): Promis
 export async function downloadAndInstallAppUpdate(
   update: Update,
   onProgress?: (progress: UpdateDownloadProgress) => void
-): Promise<void> {
+): Promise<UpdateInstallResult> {
   let downloadedBytes = 0;
   let totalBytes: number | null = null;
 
@@ -146,5 +179,14 @@ export async function downloadAndInstallAppUpdate(
   });
 
   clearSkippedUpdateVersion();
-  await relaunch();
+  try {
+    await relaunch();
+    return { relaunched: true };
+  } catch (err) {
+    console.warn("更新安装已完成，但自动重启失败:", err);
+    return {
+      relaunched: false,
+      warning: "更新已下载并安装完成，但自动重启失败，请手动关闭并重新打开应用以生效。",
+    };
+  }
 }

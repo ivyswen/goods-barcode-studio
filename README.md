@@ -1,6 +1,6 @@
 # 条码工坊 (Goods Barcode Studio)
 
-> **条码工坊**是一款本地优先、开箱即用的商品条形码生成、批量导出与标签排版打印桌面应用。基于 **Tauri 2 + Vue 3 + Vite + TypeScript** 构建，提供纯本地计算、低内存占用与离线隐私保护。
+> **条码工坊**是一款本地优先、开箱即用的商品条形码生成、批量导出与标签排版打印桌面应用。基于 **Tauri 2 + Vue 3 + Vite + TypeScript** 构建，所有条码计算、渲染与导出均在本地完成；桌面端支持可选的 GitHub Releases 自动更新检查（使用 Ed25519 验签，可在设置中一键关闭以适应纯离线/内网环境）。
 
 ---
 
@@ -16,7 +16,9 @@
 | **批量保存方式** | 🗜️ **ZIP 压缩包**（默认附带 UTF-8 BOM CSV 清单，可选附带 JSON 清单）<br/>📁 **直接写本地文件夹**（自动建子目录落盘，重名自动加序号防覆盖） | 团队归档、设计交付、仓库快速分发 |
 | **批量打印工作台** | 卷筒热敏标签纸（40×30、50×30、60×40mm等）<br/>A4/A5 拼版纸（A4-24/21/18/12联、A5-8联）及自定义规格 | 标签打印机出纸、A4/A5 不干胶批量打印 |
 | **独立份数与可扫性护栏** | 为每个商品独立设置打印张数（`+` / `-` 步进器），单次保护上限 2000 张；支持纸张超界硬拦截与窄条可扫性提示 | 按入库批次数量批量打标贴标 |
-| **参数自动保存与迁移** | 生成样式、导出偏好与打印模板自动保存至本地 WebView 存储（`localStorage`）；顶栏提供「⚙️ 备份/迁移」导出/导入经 Schema 校验的 `.json` 配置包（生成结果库与批量文本仅当前会话保留） | 日常免重复配置、跨电脑迁移设置 |
+| **参数自动保存与迁移** | 生成样式、导出偏好与打印模板自动保存至本地 WebView 存储（`localStorage`）；顶栏提供「⚙️ 设置/备份」导出/导入经 Schema 校验的 `.json` 配置包（生成结果库与批量文本仅当前会话保留） | 日常免重复配置、跨电脑迁移设置 |
+| **剪贴板快捷复制** | 支持一键复制高清 PNG 图像、SVG 源码或条码数值到系统剪贴板 | 快速粘贴至聊天软件或文档 |
+| **应用内自动更新（可关闭）** | 桌面端基于 `tauri-plugin-updater` 检查 `https://github.com/ivyswen/goods-barcode-studio/releases/latest/download/latest.json` 并执行 Ed25519 公钥验签；可在「设置/备份」或更新弹窗关闭自动检查 | 版本升级与内网离线合规 |
 
 ---
 
@@ -53,8 +55,8 @@
 ## 本地开发与构建
 
 ### 运行环境要求
-- **Node.js** >= 18
-- **pnpm** >= 9
+- **Node.js** >= 22
+- **pnpm** >= 10
 - **Rust stable** 工具链 (MSVC on Windows)
 - **Tauri 2 CLI**
 
@@ -82,7 +84,7 @@ pnpm build
 pnpm tauri build
 ```
 
-打包产物位于 `src-tauri/target/release/bundle/nsis/条码工坊_0.1.2_x64-setup.exe`。
+打包产物位于 `src-tauri/target/release/bundle/nsis/条码工坊_0.1.3_x64-setup.exe`。
 
 ---
 
@@ -92,21 +94,23 @@ pnpm tauri build
 src/
   components/
     PrintModal.vue        # 批量打印与标签排版工作台组件
+    UpdateModal.vue       # GitHub Releases 自动更新弹窗组件
   utils/
     PlatformConstants.ts  # 运行环境集中判断 (IS_TAURI)
     barcode.ts            # 条码校验位、制式消歧、批量文本解析与 SVG 渲染
     backup.ts             # 配置备份 Schema 校验、清洗与存储常量
     exporter.ts           # 多格式转换 (SVG/PNG/JPG/WebP)、批量编排、防重命名与 CSV/JSON 清单
     printer.ts            # 标签预设、纸张边界校验、可扫性评估、分页与 @page 样式生成
+    updater.ts            # 应用更新检查、超时保护与安装重启封装
   App.vue                 # 主工作台、批量生成、多选管理与导出面板
   styles.css              # 界面视觉设计、响应式布局与 @media print 隔离样式
   main.ts                 # Vue 应用入口
 tests/                    # Vitest 单元测试
 src-tauri/
-  capabilities/           # Tauri 最小权限配置 (仅 Dialog 授权路径与 FS)
-  tauri.conf.json         # 桌面客户端窗口、CSP、打包格式与元数据配置
+  capabilities/           # Tauri 最小权限配置 (Dialog、FS、Updater、Process)
+  tauri.conf.json         # 桌面客户端窗口、CSP、Updater 公钥与打包配置
   src/
-    lib.rs                # Tauri 插件注册
+    lib.rs                # Tauri 插件注册 (Dialog、FS、Process、Updater)
 ```
 
 ---

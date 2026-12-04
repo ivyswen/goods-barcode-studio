@@ -7,7 +7,7 @@
 ## 当前事实
 
 - 当前交付目标是桌面应用。
-- 前端当前直接使用 Tauri 官方的 Dialog 与 FS 插件。
+- 前端当前直接使用 Tauri 官方的 Dialog、FS、Updater 与 Process 插件。
 - 项目当前没有自定义 Tauri Command、`src/services/`、前端路由、Pinia 或数据库层。
 
 ## 自定义 Tauri Command

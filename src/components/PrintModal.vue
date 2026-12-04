@@ -13,6 +13,7 @@ import {
   type SheetType,
   LABEL_PRESETS,
   PAPER_DIMENSIONS,
+  PRINT_LIMITS,
   MAX_PRINT_LABELS,
   flattenPrintItems,
   paginatePrintItems,
@@ -40,6 +41,7 @@ const previewPage = ref<number>(1);
 const previewZoom = ref<number>(1);
 const saveFeedbackText = ref<string>("");
 const isSyncingFromStorage = ref<boolean>(false);
+const confirmCriticalScannability = ref<boolean>(false);
 
 const config = reactive<PrintOptions>({ ...DEFAULT_PRINT_CONFIG });
 const itemEntries = ref<PrintItemConfig[]>([]);
@@ -205,13 +207,14 @@ const renderedSvgMap = computed<Map<string, RenderedLabelSvg>>(() => {
     if (map.has(item.id)) continue;
 
     const barWidth = item.barWidthPx ?? 2;
+    const barHeight = item.barHeightPx ?? 88;
     try {
       const built = renderBarcodeSvg(
         item.value,
         item.format as ResolvedBarcodeFormat,
         {
           barWidth,
-          barHeight: 88,
+          barHeight,
           lineColor: item.lineColor ?? "#111827",
           backgroundColor: item.backgroundColor ?? "#ffffff",
           showText: config.showCodeText,
@@ -258,6 +261,18 @@ const scannabilityIssues = computed(() => {
   return checkLabelScannability(checkTargets, config);
 });
 
+const criticalScannabilityIssues = computed(() =>
+  scannabilityIssues.value.filter((i) => i.severity === "critical")
+);
+
+const cautionScannabilityIssues = computed(() =>
+  scannabilityIssues.value.filter((i) => i.severity === "caution")
+);
+
+watch(criticalScannabilityIssues, () => {
+  confirmCriticalScannability.value = false;
+});
+
 const totalLabelsCount = computed<number>(() => {
   return itemEntries.value.reduce((acc, entry) => acc + clampQuantity(entry.quantity), 0);
 });
@@ -269,8 +284,12 @@ const flattenedLabels = computed(() => {
   return flattenPrintItems(itemEntries.value);
 });
 
-const safeCols = computed<number>(() => Math.max(1, Math.floor(config.cols || 1)));
-const safeRows = computed<number>(() => Math.max(1, Math.floor(config.rows || 1)));
+const safeCols = computed<number>(() =>
+  Math.min(PRINT_LIMITS.cols.max, Math.max(PRINT_LIMITS.cols.min, Math.floor(config.cols || PRINT_LIMITS.cols.fallback)))
+);
+const safeRows = computed<number>(() =>
+  Math.min(PRINT_LIMITS.rows.max, Math.max(PRINT_LIMITS.rows.min, Math.floor(config.rows || PRINT_LIMITS.rows.fallback)))
+);
 
 const itemsPerPage = computed<number>(() => {
   if (config.category === "roll") return 1;
@@ -319,8 +338,14 @@ onBeforeUnmount(() => {
   removeDynamicPrintStyle();
 });
 
+const canExecutePrint = computed<boolean>(() => {
+  if (totalLabelsCount.value === 0 || !layoutValidation.value.valid || isOverPrintLimit.value) return false;
+  if (criticalScannabilityIssues.value.length > 0 && !confirmCriticalScannability.value) return false;
+  return true;
+});
+
 async function handlePrint(): Promise<void> {
-  if (totalLabelsCount.value === 0 || !layoutValidation.value.valid || isOverPrintLimit.value) return;
+  if (!canExecutePrint.value) return;
 
   removeDynamicPrintStyle();
 
@@ -447,45 +472,45 @@ async function handlePrint(): Promise<void> {
               <template v-if="config.category === 'sheet' && config.sheetType === 'custom'">
                 <label class="dim-field">
                   <span>纸宽(mm)</span>
-                  <input v-model.number="config.paperWidthMm" type="number" min="50" max="600" step="1" />
+                  <input v-model.number="config.paperWidthMm" type="number" :min="PRINT_LIMITS.paperWidthMm.min" :max="PRINT_LIMITS.paperWidthMm.max" step="1" />
                 </label>
                 <label class="dim-field">
                   <span>纸高(mm)</span>
-                  <input v-model.number="config.paperHeightMm" type="number" min="50" max="600" step="1" />
+                  <input v-model.number="config.paperHeightMm" type="number" :min="PRINT_LIMITS.paperHeightMm.min" :max="PRINT_LIMITS.paperHeightMm.max" step="1" />
                 </label>
               </template>
               <label class="dim-field">
                 <span>标签宽(mm)</span>
-                <input v-model.number="config.widthMm" type="number" min="10" max="300" step="0.5" />
+                <input v-model.number="config.widthMm" type="number" :min="PRINT_LIMITS.widthMm.min" :max="PRINT_LIMITS.widthMm.max" step="0.5" />
               </label>
               <label class="dim-field">
                 <span>标签高(mm)</span>
-                <input v-model.number="config.heightMm" type="number" min="10" max="300" step="0.5" />
+                <input v-model.number="config.heightMm" type="number" :min="PRINT_LIMITS.heightMm.min" :max="PRINT_LIMITS.heightMm.max" step="0.5" />
               </label>
               <template v-if="config.category === 'sheet'">
                 <label class="dim-field">
                   <span>拼版列数</span>
-                  <input v-model.number="config.cols" type="number" min="1" max="20" step="1" />
+                  <input v-model.number="config.cols" type="number" :min="PRINT_LIMITS.cols.min" :max="PRINT_LIMITS.cols.max" step="1" />
                 </label>
                 <label class="dim-field">
                   <span>拼版行数</span>
-                  <input v-model.number="config.rows" type="number" min="1" max="30" step="1" />
+                  <input v-model.number="config.rows" type="number" :min="PRINT_LIMITS.rows.min" :max="PRINT_LIMITS.rows.max" step="1" />
                 </label>
                 <label class="dim-field">
                   <span>水平间隙(mm)</span>
-                  <input v-model.number="config.gapHorizontalMm" type="number" min="0" max="30" step="0.5" />
+                  <input v-model.number="config.gapHorizontalMm" type="number" :min="PRINT_LIMITS.gapHorizontalMm.min" :max="PRINT_LIMITS.gapHorizontalMm.max" step="0.5" />
                 </label>
                 <label class="dim-field">
                   <span>垂直间隙(mm)</span>
-                  <input v-model.number="config.gapVerticalMm" type="number" min="0" max="30" step="0.5" />
+                  <input v-model.number="config.gapVerticalMm" type="number" :min="PRINT_LIMITS.gapVerticalMm.min" :max="PRINT_LIMITS.gapVerticalMm.max" step="0.5" />
                 </label>
                 <label class="dim-field">
                   <span>上边距(mm)</span>
-                  <input v-model.number="config.pageMarginTopMm" type="number" min="0" max="50" step="0.5" />
+                  <input v-model.number="config.pageMarginTopMm" type="number" :min="PRINT_LIMITS.pageMarginTopMm.min" :max="PRINT_LIMITS.pageMarginTopMm.max" step="0.5" />
                 </label>
                 <label class="dim-field">
                   <span>左边距(mm)</span>
-                  <input v-model.number="config.pageMarginLeftMm" type="number" min="0" max="50" step="0.5" />
+                  <input v-model.number="config.pageMarginLeftMm" type="number" :min="PRINT_LIMITS.pageMarginLeftMm.min" :max="PRINT_LIMITS.pageMarginLeftMm.max" step="0.5" />
                 </label>
               </template>
             </div>
@@ -502,14 +527,29 @@ async function handlePrint(): Promise<void> {
             <p v-for="(warn, idx) in layoutValidation.warnings" :key="idx">{{ warn }}</p>
           </div>
 
-          <div v-if="scannabilityIssues.length" class="print-alert print-alert-warn">
-            <strong>条码缩印可扫性提示</strong>
-            <p>以下条码在当前标签尺寸下窄条宽度偏小，可能影响扫码枪识别：</p>
+          <div v-if="criticalScannabilityIssues.length" class="print-alert print-alert-error">
+            <strong>条码过窄警告（存在不可扫风险）</strong>
+            <p>以下条码窄条宽度（X尺寸）小于 0.19mm，打印后扫码枪极可能无法识别：</p>
             <ul>
-              <li v-for="issue in scannabilityIssues.slice(0, 4)" :key="issue.itemId">
-                {{ issue.itemName }}（X尺寸 ≈ {{ issue.xDimMm.toFixed(2) }}mm，{{ issue.severity === "critical" ? "过窄" : "偏紧凑" }}）
+              <li v-for="issue in criticalScannabilityIssues.slice(0, 4)" :key="issue.itemId">
+                {{ issue.itemName }}（X尺寸 ≈ {{ issue.xDimMm.toFixed(2) }}mm）
               </li>
-              <li v-if="scannabilityIssues.length > 4">另有 {{ scannabilityIssues.length - 4 }} 项同理…</li>
+              <li v-if="criticalScannabilityIssues.length > 4">另有 {{ criticalScannabilityIssues.length - 4 }} 项同理…</li>
+            </ul>
+            <label class="compact-switch" style="margin-top: 8px; font-weight: 600;">
+              <input type="checkbox" v-model="confirmCriticalScannability" />
+              <span>我已知晓扫码风险，仍坚持打印</span>
+            </label>
+          </div>
+
+          <div v-if="cautionScannabilityIssues.length" class="print-alert print-alert-warn">
+            <strong>条码缩印可扫性提示</strong>
+            <p>以下条码在当前标签尺寸下窄条宽度偏紧凑（&lt; 0.25mm），建议实测扫码效果：</p>
+            <ul>
+              <li v-for="issue in cautionScannabilityIssues.slice(0, 4)" :key="issue.itemId">
+                {{ issue.itemName }}（X尺寸 ≈ {{ issue.xDimMm.toFixed(2) }}mm）
+              </li>
+              <li v-if="cautionScannabilityIssues.length > 4">另有 {{ cautionScannabilityIssues.length - 4 }} 项同理…</li>
             </ul>
           </div>
 
@@ -745,7 +785,8 @@ async function handlePrint(): Promise<void> {
         <button class="button button-secondary" @click="emit('close')">关闭</button>
         <button
           class="button button-primary"
-          :disabled="totalLabelsCount === 0 || !layoutValidation.valid || isOverPrintLimit"
+          :disabled="!canExecutePrint"
+          :title="criticalScannabilityIssues.length > 0 && !confirmCriticalScannability ? '请先在左侧确认过窄条码的扫码风险' : ''"
           @click="handlePrint"
         >
           <span>🖨️</span> 立即调用系统打印 ({{ totalLabelsCount }} 张标签 / {{ totalPages }} 页) →
